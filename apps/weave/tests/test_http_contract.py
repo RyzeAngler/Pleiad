@@ -1266,7 +1266,7 @@ def test_scheduler_storage_failure_closes_http_admission_and_readiness_before_ac
         finally:
             with pytest.raises(ExceptionGroup):
                 await service.shutdown()
-            assert service.owner_descriptor is None
+            assert not service.owner_lock.held
 
     asyncio.run(scenario())
 

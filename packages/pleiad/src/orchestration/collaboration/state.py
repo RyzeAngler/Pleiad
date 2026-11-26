@@ -91,12 +91,19 @@ class CollaborationState(ContractModel):
     @model_validator(mode="after")
     def validate_relations(self) -> "CollaborationState":
         """Reject dangling ownership and multiple writers in a persisted scope."""
+        self.validate_members()
+        self.validate_works()
+        self.validate_events()
+        self.validate_messages()
+        return self
+
+    def validate_members(self) -> None:
+        """Validate root membership, acyclic hierarchy, and independent Sessions."""
         if self.root_member_id not in self.members:
             raise ValueError("A scope requires its root member")
         root = self.members[self.root_member_id]
         if root.depth != 0 or root.parent_member_id is not None:
             raise ValueError("The root must have depth zero and no parent")
-        writers: set[str] = set()
         for identity, member in self.members.items():
             if identity != member.member_id:
                 raise ValueError("Member keys must match their identity")
@@ -108,6 +115,10 @@ class CollaborationState(ContractModel):
                     raise ValueError("Members require an acyclic parent with the preceding depth")
         if len({value.session_id for value in self.members.values()}) != len(self.members):
             raise ValueError("Members must have independent Sessions")
+
+    def validate_works(self) -> None:
+        """Validate work ownership, permit admission, single active writer, and receipts."""
+        writers: set[str] = set()
         for identity, work in self.works.items():
             if identity != work.proposal.work_id or work.proposal.member_id not in self.members:
                 raise ValueError("Works must belong to their recorded member")
@@ -131,12 +142,18 @@ class CollaborationState(ContractModel):
                 raise ValueError("Running and paused work require their accepted Run identity")
             if work.receipt is not None and work.receipt.run_id != work.run_id:
                 raise ValueError("Work receipt must retain its original Run identity")
+
+    def validate_events(self) -> None:
+        """Validate collaboration event ordering, scope containment, and unique IDs."""
         if tuple(value.sequence for value in self.events) != tuple(range(1, len(self.events) + 1)):
             raise ValueError("Collaboration event sequences must be continuous")
         if any(value.scope_id != self.scope_id for value in self.events):
             raise ValueError("Events cannot escape their scope")
         if len({value.event_id for value in self.events}) != len(self.events):
             raise ValueError("Event identities must be unique")
+
+    def validate_messages(self) -> None:
+        """Validate message identities, member ownership, and consumption pairs."""
         for identity, message in self.messages.items():
             if identity != message.message_id or identity != message.envelope.input_id:
                 raise ValueError("Message and Session input identities must match")
@@ -148,7 +165,6 @@ class CollaborationState(ContractModel):
                 raise ValueError("Work input delivery must retain its target member")
             if (message.consumed_run_id is None) != (message.consumed_step_id is None):
                 raise ValueError("Consumed messages require both their Run and model step")
-        return self
 
 
 def transition(work: WorkRecord, phase: WorkPhase) -> WorkRecord:

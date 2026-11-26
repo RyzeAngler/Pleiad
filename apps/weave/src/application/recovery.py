@@ -2,9 +2,9 @@ import logging
 from datetime import UTC, datetime
 
 from pleiad.errors.base import ErrorType
-from pleiad.sandbox.backends.oci import OciSandbox
 from pleiad.sandbox.errors import SandboxCleanupError, SandboxExecutionError, SandboxUnavailableError
 from pleiad.sandbox.models import SandboxObservation, SandboxReceipt
+from pleiad.sandbox.sandbox import SandboxBackend
 from pleiad.sessions.records import OperationRecord, ToolCallRecord
 from pleiad.sessions.recovery import ActionEvidence, ActionRef
 from pleiad.sessions.state import SessionState
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 async def observe_command_actions(
-    backend: OciSandbox,
+    backend: SandboxBackend,
     journal: SessionState,
     run_id: str,
     *,

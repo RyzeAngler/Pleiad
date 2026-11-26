@@ -7,9 +7,9 @@ from pleiad.contracts import ContractModel, JsonValue
 from pleiad.messages.images import ResolvedImage
 from pleiad.models.images.adapter import ImageReply, image_data_url
 from pleiad.models.images.contracts import (
+    BaseImageRequest,
     ImageCapabilities,
     ImageEditRequest,
-    ImageGenerationRequest,
     ImageResponse,
     ImageSource,
     ImageUsage,
@@ -105,7 +105,7 @@ class QwenImageAdapter:
         transparent_output="unsupported",
     )
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Reject unsupported options before resolving images or submitting HTTP.
 
         Args:
@@ -158,7 +158,7 @@ class QwenImageAdapter:
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit one native request and normalize its original image sources.

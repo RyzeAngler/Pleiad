@@ -75,16 +75,17 @@ line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["ANN", "ASYNC", "B", "C4", "D", "E", "F", "I", "RUF", "S", "SIM", "UP"]
+select = ["ANN", "ASYNC", "B", "C4", "C90", "D", "E", "F", "I", "N", "RUF", "S", "SIM", "UP"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+max-complexity = 25
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["D", "S101"]
-"**/tests/**/*.py" = ["D", "S101"]
+"tests/**/*.py" = ["C901", "D", "S101"]
+"**/tests/**/*.py" = ["C901", "D", "S101"]
 "**/__init__.py" = ["D104"]
 "src/**/*.py" = ["D"]
+"src/infrastructure/storage/product_models.py" = ["N818"]
 "src/tui/**/*.py" = ["D", "RUF001"]
 "src/agent/prompt.py" = ["RUF001"]
 

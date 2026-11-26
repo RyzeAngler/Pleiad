@@ -1,10 +1,11 @@
 from pleiad.models.anthropic.client import AnthropicModelClient
+from pleiad.models.input import ModelClient
 from pleiad.models.openai.client import OpenAIModelClient
 
 from pleiad_weave.infrastructure.config import Settings
 
 
-def create_model(settings: Settings, role: str = "text") -> OpenAIModelClient | AnthropicModelClient:
+def create_model(settings: Settings, role: str = "text") -> ModelClient:
     """Bind one product model role directly to a public SDK protocol client.
 
     Args:

@@ -7,8 +7,7 @@ from pleiad.context.selection.models import ContextBlock
 from pleiad.contracts import ContractModel, JsonObject, JsonSchema
 from pleiad.errors.base import PleiadError
 from pleiad.events.contracts import Event
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.orchestration.graph.executor import GraphExecutor
 from pleiad.orchestration.graph.state import GraphStatus, NodeResult, NodeResume, NodeStatus
 from pleiad.orchestration.graph.validation import GraphValidator
@@ -59,7 +58,7 @@ class GraphControls:
         execution_id: str,
         details: ProductDetails,
         content: ProductContent,
-        models: Mapping[str, OpenAIModelClient | AnthropicModelClient],
+        models: Mapping[str, ModelClient],
         runner: Runner,
         session_store: SessionStore,
         *,

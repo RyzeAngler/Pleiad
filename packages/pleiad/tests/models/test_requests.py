@@ -2,9 +2,11 @@ import pytest
 
 from pleiad.contracts import JsonValue
 from pleiad.messages.message import AssistantMessage
+from pleiad.models.anthropic.adapter import anthropic_messages
 from pleiad.models.anthropic.request import AnthropicRequest
+from pleiad.models.input import ModelInput
+from pleiad.models.openai.adapter import openai_messages
 from pleiad.models.openai.request import OpenAIRequest
-from pleiad.runtime.execution.model_input import ModelInput, anthropic_messages, openai_messages
 
 
 @pytest.mark.parametrize(

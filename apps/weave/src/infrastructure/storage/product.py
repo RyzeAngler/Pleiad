@@ -15,23 +15,18 @@ from pleiad.sessions.recovery import ActionRef, ReconcileResult
 from pydantic import TypeAdapter
 
 from pleiad_weave.infrastructure.storage.model_inputs import ROUTER_BATCH_SOURCE_BYTES
+from pleiad_weave.infrastructure.storage.product_admission import OutcomeAdmissionCheck, verify_outcome_admission
 from pleiad_weave.infrastructure.storage.product_models import (
-    MAX_TARGET_EXECUTIONS,
     TERMINAL_STATUSES,
-    AnswerQuestionAction,
     Artifact,
-    ArtifactMetadata,
     Attachment,
     Attention,
     AttentionView,
     BudgetReservation,
     ChatMessageRequest,
     ContextReference,
-    CreateSpaceAction,
-    DeliverInputAction,
     Delivery,
     DeliveryView,
-    DispatchAction,
     Execution,
     ExecutionRun,
     ExecutionRunPage,
@@ -42,7 +37,6 @@ from pleiad_weave.infrastructure.storage.product_models import (
     HandbackResolution,
     InboxItem,
     InputDisposition,
-    InputDispositionView,
     Message,
     MessageReceipt,
     MessageView,
@@ -51,19 +45,24 @@ from pleiad_weave.infrastructure.storage.product_models import (
     ProductConflict,
     ProductEvent,
     Report,
-    ReportSummary,
-    RequestCancelAction,
-    RequestClarificationAction,
     ResolutionReceipt,
     ResolutionRequest,
     RouteAttempt,
     RouteDecision,
     RouteReceipt,
-    RoutingStatus,
     Snapshot,
     Space,
     SpaceConfiguration,
     SpaceView,
+)
+from pleiad_weave.infrastructure.storage.product_reports import accept_report_record, evaluate_completion_reasons
+from pleiad_weave.infrastructure.storage.product_routing import apply_route_decision_in_transaction
+from pleiad_weave.infrastructure.storage.product_views import (
+    build_events_page,
+    build_message_page,
+    build_snapshot,
+    is_reassignment_pending,
+    project_message_view,
 )
 
 JSON_OBJECT = TypeAdapter[JsonObject](JsonObject)
@@ -786,148 +785,19 @@ class ProductStore:
         causation_id: str | None,
     ) -> bool:
         """Reserve progress for exact outcomes already owed by durable host producers."""
-        if source == "weave.report":
-            report = self.load(connection, "reports", causation_id, Report) if causation_id is not None else None
-            valid = (
-                report is not None
-                and report.kind != "progress"
-                and not report.rejection_reasons
-                and target_kind == "router"
-                and target_id == "router"
-                and input_id == origin_input_id == stable_id(f"report-input/{causation_id}")
-            )
-        elif source == "weave.child":
-            child = self.load(connection, "executions", causation_id, Execution) if causation_id is not None else None
-            valid = (
-                child is not None
-                and child.status in TERMINAL_STATUSES
-                and child.parent_execution_id == target_id
-                and target_kind == "execution"
-                and input_id == origin_input_id == stable_id(f"child-result/{child.execution_id}/{child.revision}")
-            )
-        elif source == "weave.validation":
-            report = self.load(connection, "reports", causation_id, Report) if causation_id is not None else None
-            valid = (
-                report is not None
-                and bool(report.rejection_reasons)
-                and report.execution_id == target_id
-                and target_kind == "execution"
-                and input_id == origin_input_id == stable_id(f"completion-correction/{causation_id}")
-            )
-            if any(
-                item.target_kind == "execution"
-                and item.target_id == target_id
-                and item.source == "weave.validation"
-                and item.status != "handled"
-                for item in self.records(connection, "inbox_items", InboxItem)
-            ):
-                raise ProductConflict("The Execution already owns a pending completion correction")
-        elif source == "weave.handback":
-            origin = self.load(connection, "inbox_items", causation_id, InboxItem) if causation_id is not None else None
-            dispositions = tuple(
-                value
-                for value in self.records(connection, "input_dispositions", InputDisposition)
-                if value.origin_input_id == causation_id
-            )
-            valid = (
-                origin is not None
-                and bool(dispositions)
-                and all(value.state != "owned" for value in dispositions)
-                and any(
-                    value.origin_input_id == causation_id
-                    for value in self.records(connection, "input_handbacks", Handback)
-                )
-                and target_kind == "router"
-                and target_id == "router"
-                and origin_input_id == causation_id
-                and input_id == f"{causation_id}/{origin.reroute_round}/handback_ready"
-            )
-        elif source == "weave.execution":
-            execution = (
-                self.load(connection, "executions", causation_id, Execution) if causation_id is not None else None
-            )
-            original = stable_id(f"execution-initial/{causation_id}")
-            valid = (
-                execution is not None
-                and origin_input_id == original
-                and (
-                    (target_kind == "router" and target_id == "router" and input_id == original)
-                    or (
-                        target_kind == "execution"
-                        and target_id == execution.execution_id
-                        and input_id == stable_id(f"input/{original}/{target_id}")
-                    )
-                )
-            )
-        elif source == "weave.attention":
-            row = connection.execute("SELECT payload FROM chat_messages WHERE id=?", (causation_id,)).fetchone()
-            answer = None if row is None else Message.model_validate_json(row["payload"])
-            attention = next(
-                (
-                    value
-                    for value in self.records(connection, "attentions", Attention)
-                    if value.status == "resolved" and value.resolution_source == causation_id
-                ),
-                None,
-            )
-            reply_origin = None if attention is None else attention.resolution_input_id
-            routed = self.load(connection, "inbox_items", origin_input_id, InboxItem)
-            routed_answer = (
-                routed is not None
-                and routed.input_id == reply_origin
-                and routed.origin_input_id == reply_origin
-                and routed.target_kind == "router"
-                and routed.target_id == "router"
-                and routed.status == "claimed"
-                and routed.source == source
-                and routed.causation_id == causation_id
-            )
-            valid = (
-                attention is not None
-                and answer is not None
-                and answer.role == "user"
-                and reply_origin is not None
-                and origin_input_id == reply_origin
-                and (
-                    (target_kind == "router" and target_id == "router" and input_id == reply_origin)
-                    or (
-                        target_kind == "execution"
-                        and (target_id == attention.execution_id or (attention.execution_id is None and routed_answer))
-                        and input_id == stable_id(f"input/{reply_origin}/{target_id}")
-                    )
-                )
-            )
-        elif source == "weave.control":
-            row = connection.execute("SELECT payload FROM chat_messages WHERE id=?", (causation_id,)).fetchone()
-            activity = None if row is None else Message.model_validate_json(row["payload"])
-            valid = (
-                activity is not None
-                and activity.source_key.startswith("control/")
-                and activity.role == "system"
-                and bool(activity.target_execution_ids)
-                and target_kind == "router"
-                and target_id == "router"
-                and input_id == origin_input_id == stable_id(activity.source_key)
-            )
-        elif source == "weave.reassessment":
-            attempts = tuple(
-                value
-                for value in self.records(connection, "route_attempts", RouteAttempt)
-                if value.decision_id == causation_id
-            )
-            current = max(attempts, key=lambda value: value.attempt) if attempts else None
-            valid = (
-                current is not None
-                and current.attempt < 3
-                and target_kind == "router"
-                and target_id == "router"
-                and input_id == origin_input_id == f"{causation_id}/{current.attempt + 1}/reassessment"
-            )
-        else:
-            return False
-        if not valid:
-            raise ProductConflict("The host outcome does not match its durable producer identity")
-        return True
+        return verify_outcome_admission(
+            self,
+            connection,
+            OutcomeAdmissionCheck(
+                source=source,
+                input_id=input_id,
+                origin_input_id=origin_input_id,
+                target_kind=target_kind,
+                target_id=target_id,
+                causation_id=causation_id,
+            ),
+            stable_id,
+        )
 
     def enqueue(
         self,
@@ -2139,205 +2009,9 @@ class ProductStore:
     def apply_route_decision(self, decision_id: str, *, attempt: int) -> RouteReceipt:
         """Apply all routing effects, formal reply, and input receipts atomically."""
         with self.transaction(write=True) as connection:
-            batch = connection.execute(
-                "SELECT attempt,state,receipt FROM route_batches WHERE decision_id=?", (decision_id,)
-            ).fetchone()
-            if batch is None:
-                raise LookupError("The Router batch does not exist")
-            if batch["state"] == "applied":
-                return RouteReceipt.model_validate_json(batch["receipt"])
-            if batch["attempt"] != attempt:
-                raise ProductConflict("The routing attempt is obsolete")
-            current = self.require(connection, "route_attempts", f"{decision_id}/{attempt}", RouteAttempt)
-            candidate = current.candidate
-            if candidate is None:
-                raise ProductConflict("The routing attempt has no persisted candidate")
-            self.check_read_versions(connection, candidate.read_versions)
-            clarified: set[str] = set()
-            for action in candidate.actions:
-                if isinstance(action, RequestClarificationAction):
-                    origins = self.route_origins(connection, candidate, action.source_input_ids)
-                    identities = {value.input_id for value in origins}
-                    if not identities or clarified.intersection(identities):
-                        raise ProductConflict("A request must belong to one concrete clarification")
-                    for question in self.records(connection, "attentions", Attention):
-                        if question.execution_id is None and question.status == "pending":
-                            pending_ids = {
-                                value.origin_input_id
-                                for value in self.routing_inputs(connection, question.source_input_ids)
-                            }
-                            if identities.intersection(pending_ids):
-                                raise ProductConflict("The request already has a pending clarification")
-                    clarified.update(identities)
-            created: dict[str, str] = {}
-            for action in candidate.actions:
-                if not isinstance(action, CreateSpaceAction):
-                    continue
-                if action.local_ref in created:
-                    raise ProductConflict("A routing decision repeats a Space local reference")
-                identity = stable_id(f"route-space/{decision_id}/{action.local_ref}")
-                space = Space(**action.configuration.model_dump(), space_id=identity)
-                self.save_space(connection, space)
-                self.emit(connection, identity, "space.created", space.model_dump(mode="json"))
-                created[action.local_ref] = identity
-            execution_ids: list[str] = []
-            attention_ids: list[str] = []
-            rerouted: dict[str, InboxItem] = {}
-            for index, action in enumerate(candidate.actions):
-                if isinstance(action, CreateSpaceAction):
-                    continue
-                elif isinstance(action, DispatchAction):
-                    if action.space_ref.kind == "existing":
-                        space_id = action.space_ref.id
-                        self.require_route_version(candidate, "space", space_id)
-                    else:
-                        if action.space_ref.id not in created:
-                            raise ProductConflict("The created Space reference is not defined earlier in this decision")
-                        space_id = created[action.space_ref.id]
-                    execution = self.insert_execution(
-                        connection,
-                        ExecutionSpec(
-                            space_id=space_id,
-                            objective=action.objective,
-                            delivery_contract=action.delivery_contract,
-                            budget_limit=action.budget_limit,
-                        ),
-                        stable_id(f"route-execution/{decision_id}/{index}"),
-                    )
-                    execution_ids.append(execution.execution_id)
-                    for origin in self.route_origins(connection, candidate, action.source_input_ids):
-                        if origin.input_id in clarified:
-                            raise ProductConflict("A request cannot be dispatched while asking for clarification")
-                        self.assign_input(connection, origin, execution.execution_id)
-                        if (
-                            connection.execute(
-                                "SELECT 1 FROM input_handbacks WHERE origin_id=?", (origin.input_id,)
-                            ).fetchone()
-                            is not None
-                        ):
-                            rerouted[origin.input_id] = origin
-                elif isinstance(action, DeliverInputAction):
-                    self.require_route_version(candidate, "execution", action.execution_id)
-                    for origin in self.route_origins(connection, candidate, action.source_input_ids):
-                        if origin.input_id in clarified:
-                            raise ProductConflict("A request cannot be delivered while asking for clarification")
-                        self.assign_input(connection, origin, action.execution_id)
-                        if (
-                            connection.execute(
-                                "SELECT 1 FROM input_handbacks WHERE origin_id=?", (origin.input_id,)
-                            ).fetchone()
-                            is not None
-                        ):
-                            rerouted[origin.input_id] = origin
-                elif isinstance(action, RequestClarificationAction):
-                    identity = stable_id(f"route-attention/{decision_id}/{index}")
-                    question = Attention(
-                        attention_id=identity,
-                        execution_id=None,
-                        kind="clarification",
-                        question=action.question,
-                        options=action.options,
-                        source_input_ids=action.source_input_ids,
-                    )
-                    self.save_attention(connection, question)
-                    self.emit(connection, identity, "attention.created", question.model_dump(mode="json"))
-                    attention_ids.append(identity)
-                elif isinstance(action, RequestCancelAction):
-                    self.require_route_version(candidate, "execution", action.execution_id)
-                    execution = self.writable_execution(connection, action.execution_id)
-                    self.change_state(connection, execution, ExecutionStatus.CANCELLING, control_intent="cancel")
-                    self.cancel_children(connection, action.execution_id)
-                elif isinstance(action, AnswerQuestionAction):
-                    self.require_route_version(candidate, "attention", action.attention_id)
-                    attention = self.require(connection, "attentions", action.attention_id, Attention)
-                    if attention.kind == "approval":
-                        raise ProductConflict("Router text cannot grant action approval")
-                    if attention.status != "pending":
-                        raise ProductConflict("The question has already been resolved")
-                    if action.source_input_id not in candidate.source_input_ids:
-                        raise ProductConflict("A business answer must identify its source in the fixed batch")
-                    source = self.require(connection, "inbox_items", action.source_input_id, InboxItem)
-                    if source.kind != "user" or source.causation_id is None:
-                        raise ProductConflict("A business answer requires a real user input source")
-                    row = connection.execute(
-                        "SELECT payload FROM chat_messages WHERE id=?", (source.causation_id,)
-                    ).fetchone()
-                    if row is None:
-                        raise ProductConflict("The business answer source has no saved user message")
-                    answer_message = Message.model_validate_json(row["payload"])
-                    if answer_message.role != "user":
-                        raise ProductConflict("A business answer requires a real user message")
-                    self.resolve_in_transaction(
-                        connection,
-                        attention,
-                        ResolutionRequest(
-                            request_id=f"route/{decision_id}/{index}",
-                            expected_revision=attention.revision,
-                            answer=action.answer,
-                            attachment_ids=answer_message.attachment_ids,
-                            context_refs=answer_message.context_refs,
-                        ),
-                        source_message=answer_message,
-                    )
-            for origin in rerouted.values():
-                self.save_input(
-                    connection,
-                    origin.model_copy(
-                        update={
-                            "routing_revision": origin.routing_revision + 1,
-                            "reroute_round": origin.reroute_round + 1,
-                        }
-                    ),
-                )
-            message: Message | None = None
-            if candidate.reply.strip():
-                source_message_ids = tuple(
-                    source.causation_id
-                    for identity in candidate.source_input_ids
-                    if (source := self.require(connection, "inbox_items", identity, InboxItem)).source
-                    == "weave.message"
-                    and source.causation_id is not None
-                )
-                report_ids = tuple(
-                    source.causation_id
-                    for identity in candidate.source_input_ids
-                    if (source := self.require(connection, "inbox_items", identity, InboxItem)).source == "weave.report"
-                    and source.causation_id is not None
-                )
-                message = self.insert_message(
-                    connection,
-                    source_key=f"route/{decision_id}",
-                    role="assistant",
-                    body=candidate.reply,
-                    target_execution_ids=tuple(execution_ids),
-                    report_ids=report_ids,
-                    source_message_ids=source_message_ids,
-                )
-            for identity in candidate.source_input_ids:
-                source = self.require(connection, "inbox_items", identity, InboxItem)
-                self.save_input(connection, source.model_copy(update={"status": "handled"}))
-            value = RouteReceipt(
-                decision_id=decision_id,
-                attempt=attempt,
-                execution_ids=tuple(execution_ids),
-                space_ids=tuple(created.values()),
-                attention_ids=tuple(attention_ids),
-                message_id=None if message is None else message.message_id,
+            return apply_route_decision_in_transaction(
+                self, connection, decision_id, attempt=attempt, make_id=stable_id
             )
-            self.save(
-                connection,
-                "route_attempts",
-                f"{decision_id}/{attempt}",
-                current.model_copy(update={"state": "applied"}),
-                decision_id=decision_id,
-                invocation_id=current.invocation_id,
-            )
-            connection.execute(
-                "UPDATE route_batches SET state='applied',receipt=? WHERE decision_id=?",
-                (value.model_dump_json(), decision_id),
-            )
-            self.emit(connection, decision_id, "route.applied", value.model_dump(mode="json"))
-            return value
 
     def reassess_route(self, decision_id: str, *, reason: str) -> RouteAttempt:
         """Create a new observation without reclaiming the original SDK inputs."""
@@ -2846,71 +2520,7 @@ class ProductStore:
         handled_input_ids: tuple[str, ...] = (),
     ) -> tuple[str, ...]:
         """Check completion against persisted ownership, artifacts, and declared obligations."""
-        reasons: list[str] = []
-        latest_input = connection.execute(
-            "SELECT COALESCE(MAX(sequence),0) FROM inbox_items WHERE target_kind='execution' AND target_id=?",
-            (execution.execution_id,),
-        ).fetchone()[0]
-        if report.input_watermark != latest_input:
-            reasons.append("New accepted input has not been included in this completion candidate")
-        if execution.control_intent != "none":
-            reasons.append("A user pause or cancel request is pending")
-        if execution.unknown_effects:
-            reasons.append("External side effects remain unknown")
-        if report.unresolved:
-            reasons.append("The Worker reports unresolved obligations")
-        if execution.delivery_contract.require_text and not report.summary.strip():
-            reasons.append("The delivery contract requires a nonblank text result")
-        if any(
-            value.origin_input_id
-            and value.target_execution_id == execution.execution_id
-            and value.required
-            and value.state == "owned"
-            and value.input_id not in handled_input_ids
-            for value in self.records(connection, "input_dispositions", InputDisposition)
-        ):
-            reasons.append("An important accepted input is still owned and unhandled")
-        children = {
-            value.execution_id: value
-            for value in self.records(connection, "executions", Execution)
-            if value.parent_execution_id == execution.execution_id
-        }
-        required_children = set(execution.delivery_contract.required_children) | {
-            value.execution_id for value in children.values() if value.required
-        }
-        if any(
-            identity not in children or children[identity].status is not ExecutionStatus.SUCCEEDED
-            for identity in required_children
-        ):
-            reasons.append("A required child Execution has not succeeded")
-        passed = {
-            value.name
-            for value in report.verification
-            if value.producer == "host"
-            and value.status == "passed"
-            and value.evidence_refs
-            and value.executed_at is not None
-        }
-        if not {value.name for value in execution.delivery_contract.required_verifications} <= passed:
-            reasons.append("Required verification evidence is incomplete")
-        required_artifacts = set(execution.delivery_contract.required_artifact_ids) | set(report.artifact_ids)
-        for identity in required_artifacts:
-            artifact = self.load(connection, "artifacts", identity, Artifact)
-            if (
-                artifact is None
-                or artifact.owner_execution_id != execution.execution_id
-                or artifact.deletion_state != "active"
-            ):
-                reasons.append(f"Artifact {identity} is unavailable or belongs to another Execution")
-                continue
-            path = (self.content_root / artifact.relative_path).resolve()
-            if (
-                not path.is_relative_to(self.content_root)
-                or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != artifact.digest
-            ):
-                reasons.append(f"Artifact {identity} is missing or corrupt")
-        return tuple(reasons)
+        return evaluate_completion_reasons(self, connection, execution, report, handled_input_ids)
 
     def accept_report(self, report: Report, *, handled_input_ids: tuple[str, ...] = ()) -> Report:
         """Commit a candidate and dispose inputs only after its actual delivery gate passes."""
@@ -2921,114 +2531,14 @@ class ProductStore:
         self, connection: sqlite3.Connection, report: Report, *, handled_input_ids: tuple[str, ...] = ()
     ) -> Report:
         """Apply one host-authored candidate within its existing product owner transaction."""
-        digest = fingerprint({"report": report.model_dump(mode="json"), "handled_input_ids": list(handled_input_ids)})
-        old = self.receipt(connection, f"report/{report.report_id}", digest, Report)
-        if old is not None:
-            return old
-        execution = self.writable_execution(connection, report.execution_id)
-        if execution.current_run_id != report.run_id:
-            raise ProductConflict("The report does not belong to the current SDK Run")
-        if execution.status not in {ExecutionStatus.RUNNING, ExecutionStatus.CANCELLING}:
-            raise ProductConflict("The Worker no longer owns active execution")
-        self.save(connection, "reports", report.report_id, report, execution_id=report.execution_id)
-        for item in self.records(connection, "inbox_items", InboxItem):
-            if (
-                item.target_kind == "execution"
-                and item.target_id == execution.execution_id
-                and item.source == "weave.validation"
-                and item.target_sequence <= report.input_watermark
-                and item.status != "handled"
-            ):
-                self.save_input(connection, item.model_copy(update={"status": "handled"}))
-        reasons = report.rejection_reasons
-        if report.kind == "ready":
-            reasons = (*reasons, *self.completion_reasons(connection, execution, report, handled_input_ids))
-        rejection = tuple(dict.fromkeys(reasons))
-        for input_id in handled_input_ids:
-            item = self.require(connection, "inbox_items", input_id, InboxItem)
-            if (
-                item.target_id != execution.execution_id
-                or item.target_kind != "execution"
-                or item.target_sequence > report.input_watermark
-            ):
-                raise ProductConflict("The report cannot dispose an input outside its owned range")
-            disposition = self.require(
-                connection,
-                "input_dispositions",
-                stable_id(f"disposition/{item.origin_input_id}/{execution.execution_id}"),
-                InputDisposition,
-            )
-            if disposition.state != "owned":
-                raise ProductConflict("The input is already disposed")
-            if rejection:
-                continue
-            self.save_disposition(
-                connection,
-                disposition.model_copy(
-                    update={
-                        "state": "handled",
-                        "revision": disposition.revision + 1,
-                        "outcome_refs": (report.report_id,),
-                    }
-                ),
-            )
-            self.save_input(connection, item.model_copy(update={"status": "handled"}))
-            self.activate_handback(connection, item.origin_input_id)
-        value = report.model_copy(update={"rejection_reasons": rejection})
-        self.save(connection, "reports", value.report_id, value, execution_id=value.execution_id)
-        if report.kind == "ready" and not rejection:
-            self.change_state(connection, execution, ExecutionStatus.SUCCEEDED, result=report.summary)
-        elif report.kind == "needs_input" and not rejection:
-            if report.question is None or not report.question.strip():
-                raise ValueError("A needs_input report requires a concrete question")
-            attention = Attention(
-                attention_id=stable_id(f"report-attention/{report.report_id}"),
-                execution_id=report.execution_id,
-                kind="clarification",
-                question=report.question,
-            )
-            self.save_attention(connection, attention)
-            self.emit(connection, attention.attention_id, "attention.created", attention.model_dump(mode="json"))
-            if execution.control_intent == "none":
-                self.change_state(connection, execution, ExecutionStatus.WAITING_INPUT)
-        elif report.kind == "failed" and not rejection:
-            for disposition in self.records(connection, "input_dispositions", InputDisposition):
-                if disposition.target_execution_id == execution.execution_id and disposition.state == "owned":
-                    self.return_in_transaction(
-                        connection,
-                        disposition.input_id,
-                        execution_id=execution.execution_id,
-                        expected_revision=disposition.revision,
-                        reason="The Worker failed before resolving this input",
-                        effect_refs=(report.report_id,),
-                        unknown_effects=bool(execution.unknown_effects),
-                    )
-            if execution.status is ExecutionStatus.CANCELLING:
-                self.change_state(connection, execution, ExecutionStatus.BLOCKED, reason="unhandled_failure")
-            else:
-                self.change_state(connection, execution, ExecutionStatus.FAILED, result=report.summary)
-        self.emit(
+        return accept_report_record(
+            self,
             connection,
-            report.execution_id,
-            "report.rejected" if rejection else "report.created",
-            value.model_dump(mode="json"),
+            report,
+            handled_input_ids=handled_input_ids,
+            make_id=stable_id,
+            make_digest=fingerprint,
         )
-        if report.kind in {"ready", "needs_input", "failed"} and not rejection:
-            input_id = stable_id(f"report-input/{report.report_id}")
-            self.enqueue(
-                connection,
-                input_id=input_id,
-                origin_input_id=input_id,
-                target_kind="router",
-                target_id="router",
-                content=value.model_dump_json(),
-                source="weave.report",
-                wake_policy="wake",
-                kind="delegate_result",
-                causation_id=report.report_id,
-            )
-        self.save_receipt(connection, f"report/{report.report_id}", digest, value)
-        return value
 
     def queue_after_rejected_report(self, report_id: str, *, evidence_refs: tuple[str, ...]) -> Execution:
         """Continue a rejected delivery after its SDK Run has already succeeded.
@@ -3200,110 +2710,17 @@ class ProductStore:
 
     def reassignment_pending(self, connection: sqlite3.Connection, origin_input_id: str) -> bool:
         """Read remaining routing or clarification responsibility without rewriting handback history."""
-        queued = connection.execute(
-            "SELECT 1 FROM inbox_items WHERE origin_id=? AND target_kind='router' AND status!='handled' "
-            "AND json_extract(payload,'$.source')='weave.handback' LIMIT 1",
-            (origin_input_id,),
-        ).fetchone()
-        if queued is not None:
-            return True
-        return any(
-            source.origin_input_id == origin_input_id
-            for question in self.records(connection, "attentions", Attention)
-            if question.execution_id is None and question.status == "pending"
-            for source in self.routing_inputs(connection, question.source_input_ids)
-        )
+        return is_reassignment_pending(self, connection, origin_input_id)
 
     def project_message(self, connection: sqlite3.Connection, message: Message) -> MessageView:
         """Join only the reports and artifact metadata actually referenced by this message."""
-        reports = tuple(self.require(connection, "reports", identity, Report) for identity in message.report_ids)
-        artifact_ids = dict.fromkeys(identity for report in reports for identity in report.artifact_ids)
-        artifact_ids.update(
-            dict.fromkeys(
-                row["target_id"]
-                for row in connection.execute(
-                    "SELECT target_id FROM object_references "
-                    "WHERE owner_kind='message' AND owner_id=? AND target_kind='artifact' ORDER BY target_id",
-                    (message.message_id,),
-                )
-            )
-        )
-        artifacts = tuple(
-            ArtifactMetadata.model_validate(
-                self.require(connection, "artifacts", identity, Artifact).model_dump(exclude={"relative_path"})
-            )
-            for identity in artifact_ids
-        )
-        dispositions: list[InputDispositionView] = []
-        for row in connection.execute(
-            "SELECT payload FROM input_dispositions WHERE origin_id IN ("
-            "SELECT origin_id FROM inbox_items WHERE target_kind='router' "
-            "AND json_extract(payload,'$.causation_id')=?) ORDER BY rowid",
-            (message.message_id,),
-        ):
-            disposition = InputDisposition.model_validate_json(row["payload"])
-            owner = self.require(connection, "executions", disposition.target_execution_id, Execution)
-            space = self.require(connection, "spaces", owner.space_id, Space)
-            dispositions.append(
-                InputDispositionView(
-                    **disposition.model_dump(),
-                    execution_objective=owner.objective,
-                    space_name=space.name,
-                    reassignment_pending=disposition.state == "returned"
-                    and self.reassignment_pending(connection, disposition.origin_input_id),
-                )
-            )
-        handbacks = tuple(
-            Handback.model_validate_json(row["payload"])
-            for row in connection.execute(
-                "SELECT payload FROM input_handbacks WHERE origin_id IN ("
-                "SELECT origin_id FROM inbox_items WHERE target_kind='router' "
-                "AND json_extract(payload,'$.causation_id')=?) ORDER BY rowid",
-                (message.message_id,),
-            )
-        )
-        handback_resolutions = tuple(
-            HandbackResolution.model_validate_json(row["payload"])
-            for row in connection.execute(
-                "SELECT r.payload FROM input_handback_resolutions r JOIN input_handbacks h ON h.id=r.id "
-                "WHERE h.origin_id IN (SELECT origin_id FROM inbox_items WHERE target_kind='router' "
-                "AND json_extract(payload,'$.causation_id')=?) ORDER BY r.rowid",
-                (message.message_id,),
-            )
-        )
-        return MessageView(
-            **message.model_dump(),
-            reports=tuple(
-                ReportSummary.model_validate(value.model_dump(include=set(ReportSummary.model_fields)))
-                for value in reports
-            ),
-            artifacts=artifacts,
-            input_dispositions=tuple(dispositions),
-            handbacks=handbacks,
-            handback_resolutions=handback_resolutions,
-        )
+        return project_message_view(self, connection, message)
 
     def message_page(
         self, connection: sqlite3.Connection, *, before_sequence: int | None = None, limit: int = 50
     ) -> Page[MessageView]:
         """Project one SQL-bounded chat page at the caller's transaction watermark."""
-        self.validate_page(limit, 0)
-        parameters: tuple[int, ...]
-        if before_sequence is None:
-            query = "SELECT payload FROM chat_messages ORDER BY sequence DESC LIMIT ?"
-            parameters = (limit + 1,)
-        else:
-            query = "SELECT payload FROM chat_messages WHERE sequence<? ORDER BY sequence DESC LIMIT ?"
-            parameters = (before_sequence, limit + 1)
-        rows = connection.execute(query, parameters).fetchall()
-        selected = tuple(Message.model_validate_json(row["payload"]) for row in reversed(rows[:limit]))
-        total = connection.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0]
-        return Page(
-            items=tuple(self.project_message(connection, value) for value in selected),
-            total=total,
-            next_cursor=selected[0].chat_sequence if len(rows) > limit else None,
-            read_sequence=self.sequence(connection),
-        )
+        return build_message_page(self, connection, before_sequence=before_sequence, limit=limit)
 
     def messages(self, *, before_sequence: int | None = None, limit: int = 50) -> Page[MessageView]:
         """Read the permanent main chat using its own stable message sequence."""
@@ -3363,87 +2780,10 @@ class ProductStore:
         """Replay globally ordered committed facts after a resumable cursor."""
         self.validate_page(limit, after_sequence)
         with self.transaction() as connection:
-            rows = connection.execute(
-                "SELECT * FROM product_events WHERE sequence>? ORDER BY sequence LIMIT ?", (after_sequence, limit + 1)
-            ).fetchall()
-            values = tuple(
-                ProductEvent(
-                    sequence=row["sequence"],
-                    event_id=row["event_id"],
-                    subject=row["subject"],
-                    type=row["type"],
-                    data=JSON_OBJECT.validate_json(row["data"]),
-                    created_at=datetime.fromisoformat(row["created_at"]),
-                )
-                for row in rows[:limit]
-            )
-            total = connection.execute(
-                "SELECT COUNT(*) FROM product_events WHERE sequence>?", (after_sequence,)
-            ).fetchone()[0]
-            return Page(
-                items=values,
-                total=total,
-                next_cursor=values[-1].sequence if len(rows) > limit else None,
-                read_sequence=self.sequence(connection),
-            )
+            return build_events_page(self, connection, after_sequence=after_sequence, limit=limit)
 
     def snapshot(self, *, limit: int = 50) -> Snapshot:
         """Build the first-screen aggregate from a single consistent read transaction."""
         self.validate_page(limit, 0)
         with self.transaction() as connection:
-            sequence = self.sequence(connection)
-            spaces = tuple(
-                self.space_view(connection, value)
-                for value in self.records(connection, "spaces", Space)
-                if not value.deleted
-            )
-            executions = tuple(
-                self.execution_view(connection, value)
-                for value in self.records(connection, "executions", Execution)
-                if value.status not in TERMINAL_STATUSES
-                and not self.require(connection, "spaces", value.space_id, Space).deleted
-            )
-            attentions = tuple(
-                self.attention_view(connection, value)
-                for value in self.records(connection, "attentions", Attention)
-                if value.status == "pending"
-            )
-            active_batches = connection.execute(
-                "SELECT decision_id,attempt FROM route_batches WHERE state IN ('pending','candidate')"
-            ).fetchall()
-            active_input_ids = {
-                input_id
-                for row in active_batches
-                for input_id in self.require(
-                    connection, "route_attempts", f"{row['decision_id']}/{row['attempt']}", RouteAttempt
-                ).source_input_ids
-            }
-            pending_inputs = tuple(
-                value
-                for value in self.records(connection, "inbox_items", InboxItem)
-                if value.target_kind == "router" and value.status == "pending"
-            )
-            if any(value.wake_policy == "wake" for value in pending_inputs):
-                active_input_ids.update(value.input_id for value in pending_inputs)
-            return Snapshot(
-                snapshot_sequence=sequence,
-                routing=RoutingStatus(
-                    state="processing" if active_input_ids else "idle",
-                    pending_input_count=len(active_input_ids),
-                ),
-                messages=self.message_page(connection, limit=limit),
-                spaces=self.page(spaces, limit=limit, cursor=0, sequence=sequence),
-                executions=self.page(executions, limit=limit, cursor=0, sequence=sequence),
-                attentions=self.page(attentions, limit=limit, cursor=0, sequence=sequence),
-                capabilities={
-                    "max_message_bytes": 65_536,
-                    "max_attachment_bytes": 25 * 1024 * 1024,
-                    "max_message_attachment_bytes": 100 * 1024 * 1024,
-                    "max_attachments": 20,
-                    "max_target_executions": MAX_TARGET_EXECUTIONS,
-                    "max_context_refs": 20,
-                    "queue_capacity": self.queue_capacity,
-                    "tool_result_page_bytes": 8192,
-                    "max_tool_result_page_bytes": 32768,
-                },
-            )
+            return build_snapshot(self, connection, limit=limit)

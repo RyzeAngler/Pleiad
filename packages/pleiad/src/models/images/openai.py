@@ -6,7 +6,7 @@ from pydantic import Field
 from pleiad.contracts import ContractModel, JsonObject
 from pleiad.messages.images import ResolvedImage
 from pleiad.models.images.adapter import ImageReply
-from pleiad.models.images.contracts import ImageCapabilities, ImageEditRequest, ImageGenerationRequest, ImageResponse
+from pleiad.models.images.contracts import BaseImageRequest, ImageCapabilities, ImageEditRequest, ImageResponse
 from pleiad.models.images.errors import ImageOperationError
 
 
@@ -25,7 +25,7 @@ class OpenAIImageAdapter:
     base_url = "https://api.openai.com/v1/"
     capabilities = ImageCapabilities(character_reference="unverified")
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Validate GPT Image options before submitting an operation."""
         options = OpenAIImageOptions.model_validate(request.provider_options)
         if model.startswith("dall-e"):
@@ -41,7 +41,7 @@ class OpenAIImageAdapter:
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit JSON generation or ordered multipart edit to OpenAI Images."""

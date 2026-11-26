@@ -5,6 +5,7 @@ from anthropic.types import RawContentBlockDeltaEvent, RawMessageDeltaEvent
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from pleiad.contracts import JsonObject
+from pleiad.models.anthropic.adapter import AnthropicStreamAccumulator
 from pleiad.models.anthropic.response import (
     AnthropicContentBlock,
     AnthropicResponse,
@@ -12,6 +13,7 @@ from pleiad.models.anthropic.response import (
 )
 from pleiad.models.anthropic.response import parse_event as parse_anthropic_event
 from pleiad.models.anthropic.response import parse_response as parse_anthropic_response
+from pleiad.models.openai.adapter import OpenAIStreamAccumulator
 from pleiad.models.openai.response import (
     OpenAIChoice,
     OpenAIResponse,
@@ -26,7 +28,6 @@ from pleiad.models.openai.response import (
 )
 from pleiad.models.openai.response import parse_response as parse_openai_response
 from pleiad.models.result import ModelFinishReason, ModelStreamEventKind
-from pleiad.runtime.execution.model_input import AnthropicStreamAccumulator, OpenAIStreamAccumulator
 
 from .support import anthropic_raw_response
 

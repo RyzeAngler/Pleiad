@@ -1,5 +1,3 @@
-"""Deterministic BM25 search for Tool and Skill descriptors."""
-
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence

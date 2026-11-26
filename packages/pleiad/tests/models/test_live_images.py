@@ -290,7 +290,7 @@ def test_live_images(live_settings: LiveSettings, operation: Literal["generate",
     path = new_output(live_settings, operation)
     scope = ImageReadScope(session_id=path.name, run_id=path.name)
     if operation == "edit":
-        request: ImageGenerationRequest = ImageEditRequest(
+        request: ImageGenerationRequest | ImageEditRequest = ImageEditRequest(
             operation_id=path.name,
             prompt=settings.edit_prompt,
             count=1,

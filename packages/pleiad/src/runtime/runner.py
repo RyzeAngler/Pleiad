@@ -43,7 +43,7 @@ from pleiad.runtime.checkpoint import ResumeDecision
 from pleiad.runtime.errors import RuntimeStateError
 from pleiad.runtime.execution.control import RuntimeAgentBinding, RuntimeHandoffBinding
 from pleiad.runtime.execution.control_state import RunControl
-from pleiad.runtime.execution.loop import AgentLoop, add_tool_usage
+from pleiad.runtime.execution.loop import AgentLoop, LoopRequest, ToolBatchRequest, add_tool_usage
 from pleiad.runtime.execution.model_input import tool_result_message
 from pleiad.runtime.execution.outcome import LoopOutcome, LoopStatus
 from pleiad.runtime.execution.read_tool_result import ReadToolResultTool
@@ -510,32 +510,35 @@ class Runner:
                                     )
                                 )
                             outcome = await self.loop.run(
-                                binding.agent,
-                                run_id=writer.run_id,
-                                memory=writer,
-                                active_step_id=active.step_id,
-                                control=handle.control,
-                                operations=operations,
-                                model=binding.agent.model,
-                                tools=binding.tools,
-                                skills=binding.skills,
-                                policy=policy,
-                                compactor=ContextCompactor(
-                                    BudgetGuard(limits.context_budget, self.token_counter), self.loop.context_renderer
-                                ),
-                                context_blocks=context,
-                                agent_fingerprint=binding.fingerprint,
-                                usage=handle.control.usage,
-                                compaction_state=None if checkpoint is None else checkpoint.compaction,
-                                event_sink=publish,
-                                history_summarizer=self.history_summarizer,
-                                root_agent_name=root_agent.name,
-                                handoffs=handoffs,
-                                handoff_count=0 if checkpoint is None else checkpoint.handoff_count,
-                                parent_run_id=parent_run_id,
-                                max_handoffs=limits.max_handoffs,
-                                image_resolver=self.image_resolver,
-                                image_limits=self.image_limits,
+                                LoopRequest(
+                                    agent=binding.agent,
+                                    run_id=writer.run_id,
+                                    memory=writer,
+                                    active_step_id=active.step_id,
+                                    control=handle.control,
+                                    operations=operations,
+                                    model=binding.agent.model,
+                                    tools=binding.tools,
+                                    skills=binding.skills,
+                                    policy=policy,
+                                    compactor=ContextCompactor(
+                                        BudgetGuard(limits.context_budget, self.token_counter),
+                                        self.loop.context_renderer,
+                                    ),
+                                    context_blocks=context,
+                                    agent_fingerprint=binding.fingerprint,
+                                    usage=handle.control.usage,
+                                    compaction_state=None if checkpoint is None else checkpoint.compaction,
+                                    event_sink=publish,
+                                    history_summarizer=self.history_summarizer,
+                                    root_agent_name=root_agent.name,
+                                    handoffs=handoffs,
+                                    handoff_count=0 if checkpoint is None else checkpoint.handoff_count,
+                                    parent_run_id=parent_run_id,
+                                    max_handoffs=limits.max_handoffs,
+                                    image_resolver=self.image_resolver,
+                                    image_limits=self.image_limits,
+                                )
                             )
                         if outcome.status is LoopStatus.PAUSED:
                             await operations.settle()
@@ -793,16 +796,18 @@ class Runner:
             outcomes = await self.loop.execute_tools(
                 deferred,
                 {tool.descriptor.name: tool for tool in (*binding.tools, ReadToolResultTool(writer))},
-                writer=writer,
-                operations=operations,
-                step=current_usage.model_calls,
-                policy=policy,
-                control=control,
-                memory_step_id=active.step_id,
-                assistant_message_id=assistant.message_id,
-                event_sink=publish,
-                run_id=writer.run_id,
-                parent_run_id=checkpoint.parent_run_id,
+                ToolBatchRequest(
+                    writer=writer,
+                    operations=operations,
+                    step=current_usage.model_calls,
+                    policy=policy,
+                    control=control,
+                    memory_step_id=active.step_id,
+                    assistant_message_id=assistant.message_id,
+                    event_sink=publish,
+                    run_id=writer.run_id,
+                    parent_run_id=checkpoint.parent_run_id,
+                ),
             )
             current_usage = control.usage
             completed = tuple(outcome for outcome in outcomes if isinstance(outcome, ToolResult))

@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from typing import Literal
+
 import pytest
 from pydantic import ValidationError
 
@@ -5,7 +8,10 @@ from pleiad.agent.agent import Agent
 from pleiad.agent.errors import AgentConfigurationError
 from pleiad.agent.policy import AgentPolicyHints
 from pleiad.contracts import CapabilityGrants, JsonSchema, SkillRef, ToolRef, thaw_json_object
+from pleiad.messages.message import AssistantMessage
+from pleiad.models.input import ModelClient, ModelInput
 from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.result import ModelFinishReason, ModelResult, ModelStreamEvent, ModelStreamEventKind, ModelUsage
 from pleiad.runtime.limits import RunLimits
 from pleiad.runtime.policy import HostPolicy, effective_policy
 
@@ -124,3 +130,37 @@ def test_agent_rejects_duplicate_skill_refs() -> None:
     """Repeated Skill references fail as configuration faults."""
     with pytest.raises(AgentConfigurationError, match="Skill refs must be unique"):
         agent(skills=(SkillRef("demo"), SkillRef("demo")))
+
+
+def test_agent_accepts_custom_model_client_protocol() -> None:
+    """Agent accepts any structural ModelClient implementation without concrete inheritance."""
+
+    class CustomModelClient:
+        protocol = "custom"
+        provider = "custom-vendor"
+        model = "custom-v1"
+        binding_fingerprint = "fp-custom"
+        image_input: Literal["supported", "unsupported", "unverified"] = "unsupported"
+
+        async def complete_input(self, model_input: ModelInput) -> ModelResult:
+            return ModelResult(
+                model=self.model,
+                provider=self.provider,
+                response_id="resp-1",
+                thinking="",
+                message=AssistantMessage(content="ok"),
+                structured_output=None,
+                finish_reason=ModelFinishReason.STOP,
+                usage=ModelUsage(),
+            )
+
+        async def stream_input(self, model_input: ModelInput) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent(ModelStreamEventKind.COMPLETED, result=await self.complete_input(model_input))
+
+        async def aclose(self) -> None:
+            return None
+
+    client = CustomModelClient()
+    assert isinstance(client, ModelClient)
+    configured = Agent(name="custom", model=client, prompt="Answer the user.")
+    assert configured.model.protocol == "custom"

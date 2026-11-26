@@ -5,7 +5,7 @@ from typing import Protocol
 import httpx
 
 from pleiad.messages.images import ResolvedImage
-from pleiad.models.images.contracts import ImageCapabilities, ImageGenerationRequest, ImageResponse
+from pleiad.models.images.contracts import BaseImageRequest, ImageCapabilities, ImageResponse
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +22,7 @@ class ImageAdapter(Protocol):
     base_url: str
     capabilities: ImageCapabilities
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Reject unsupported options before authorization or paid submission."""
         ...
 
@@ -30,7 +30,7 @@ class ImageAdapter(Protocol):
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit once, raising HTTP status or safe business errors on failure."""

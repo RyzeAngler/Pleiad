@@ -899,10 +899,10 @@ def test_controlled_shutdown_settles_the_accepted_router_result_without_spending
             messages = service.store.messages().items
             assert [value.body for value in messages if value.role == "assistant"] == ["Both Workers are running."]
             assert not any(value.type == "route.failed" for value in service.store.events().items)
-            assert service.owner_descriptor is None and not service.ready
+            assert not service.owner_lock.held and not service.ready
         finally:
             model.release_router.set()
-            if service.owner_descriptor is not None:
+            if service.owner_lock.held:
                 await service.shutdown()
 
     asyncio.run(scenario())
@@ -1857,7 +1857,7 @@ def test_provider_http_500_charges_the_committed_sdk_receipt_before_blocking_and
                 work.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await work
-            if service.owner_descriptor is None:
+            if not service.owner_lock.held:
                 await service.agents.aclose()
 
     asyncio.run(scenario())

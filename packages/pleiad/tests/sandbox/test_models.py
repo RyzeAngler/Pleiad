@@ -1,11 +1,14 @@
+import asyncio
 import math
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 
 import pytest
 from pydantic import ValidationError
 
-from pleiad.sandbox.models import SandboxMount, SandboxRequest, SandboxResult
+from pleiad.sandbox.models import SandboxMount, SandboxObservation, SandboxReceipt, SandboxRequest, SandboxResult
 from pleiad.sandbox.policy import SandboxPolicy
+from pleiad.sandbox.sandbox import Sandbox, SandboxBackend
 
 
 def policy(
@@ -139,3 +142,30 @@ def test_result_requires_actual_backend_and_finite_duration() -> None:
         SandboxResult(exit_code=0, backend="docker", duration_seconds=math.inf)
     with pytest.raises(ValueError, match="must not claim"):
         SandboxResult(exit_code=0, backend="docker", timed_out=True)
+
+
+def test_sandbox_accepts_custom_sandbox_backend_protocol() -> None:
+    """Sandbox depends on SandboxBackend protocol rather than concrete OciSandbox."""
+
+    class CustomSandboxBackend:
+        runtime = "firecracker"
+
+        def available(self) -> bool:
+            return True
+
+        async def execute(
+            self, request: SandboxRequest, *, on_accept: Callable[[SandboxReceipt], Awaitable[None]] | None = None
+        ) -> SandboxResult:
+            return SandboxResult(exit_code=0, stdout=b"ok", backend=self.runtime)
+
+        async def query(self, operation_id: str) -> SandboxObservation:
+            return SandboxObservation(operation_id=operation_id, state="unknown")
+
+        async def stop(self, receipt: SandboxReceipt) -> SandboxObservation:
+            return SandboxObservation(operation_id=receipt.operation_id, state="cancelled", receipt=receipt)
+
+    backend = CustomSandboxBackend()
+    assert isinstance(backend, SandboxBackend)
+    sandbox = Sandbox(backend)
+    result = asyncio.run(sandbox.execute(SandboxRequest(cwd=PurePosixPath("/pleiad"), policy=policy(), argv=("echo",))))
+    assert result.backend == "firecracker" and result.stdout == b"ok"

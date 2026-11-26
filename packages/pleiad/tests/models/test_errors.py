@@ -2,7 +2,7 @@ from pleiad.errors.base import ErrorType, SystemFault
 from pleiad.models.errors import ModelErrorCode, ModelRateLimitError, classify_provider_error
 
 
-class RateLimitFailure(Exception):
+class RateLimitFailureError(Exception):
     status_code = 429
 
 
@@ -18,7 +18,7 @@ def test_specific_model_error_exposes_only_the_global_error_fields() -> None:
 
 
 def test_provider_error_classifies_rate_limit_without_exposing_provider_text() -> None:
-    error = classify_provider_error(RateLimitFailure("secret provider response"))
+    error = classify_provider_error(RateLimitFailureError("secret provider response"))
 
     assert isinstance(error, ModelRateLimitError)
     assert error.code == ModelErrorCode.RATE_LIMIT

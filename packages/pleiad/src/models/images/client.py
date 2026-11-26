@@ -11,6 +11,7 @@ from pleiad.messages.images import ImageLimits, ImageReadScope, ImageResolver, R
 from pleiad.models.binding import binding_fingerprint
 from pleiad.models.images.adapter import ImageAdapter
 from pleiad.models.images.contracts import (
+    BaseImageRequest,
     ImageCapabilities,
     ImageClientSettings,
     ImageEditRequest,
@@ -141,9 +142,9 @@ class ImageClient:
         Raises:
             ImageOperationError: If submission fails or an operation conflicts.
         """
-        if isinstance(request, ImageEditRequest):
+        if not isinstance(request, ImageGenerationRequest):
             raise ImageOperationError(
-                "invalid_request", "Use edit for image references.", operation_id=request.operation_id
+                "invalid_request", "Use edit for image references.", operation_id=getattr(request, "operation_id", "")
             )
         return await self.submit(request)
 
@@ -170,7 +171,7 @@ class ImageClient:
         """
         return await self.submit(request, resolver=resolver, scope=scope)
 
-    def validate_capabilities(self, request: ImageGenerationRequest) -> None:
+    def validate_capabilities(self, request: BaseImageRequest) -> None:
         """Reject closed clients and explicitly unsupported requested capabilities."""
         if self.closed:
             raise ImageOperationError(
@@ -196,7 +197,7 @@ class ImageClient:
 
     async def submit(
         self,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         *,
         resolver: ImageResolver | None = None,
         scope: ImageReadScope | None = None,
@@ -256,7 +257,7 @@ class ImageClient:
 
     async def send(
         self,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
         *,
         scope: ImageReadScope | None,

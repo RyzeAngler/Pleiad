@@ -7,9 +7,9 @@ from pleiad.contracts import ContractModel, JsonObject
 from pleiad.messages.images import ResolvedImage
 from pleiad.models.images.adapter import ImageReply
 from pleiad.models.images.contracts import (
+    BaseImageRequest,
     ImageCapabilities,
     ImageEditRequest,
-    ImageGenerationRequest,
     ImageResponse,
     ImageSource,
 )
@@ -63,7 +63,7 @@ class GLMImageAdapter:
         transparent_output="unsupported",
     )
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Reject unsupported operations and options before paid submission."""
         if isinstance(request, ImageEditRequest):
             raise ValueError("GLM image generation does not accept reference images")
@@ -92,7 +92,7 @@ class GLMImageAdapter:
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit native JSON once and retain validated original download URLs."""

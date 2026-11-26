@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,8 +12,7 @@ from pleiad.context.selection.models import ContextBlock
 from pleiad.contracts import CapabilityGrants, ContractModel, JsonObject, SkillRef, ToolRef
 from pleiad.events.contracts import Event, EventSink
 from pleiad.messages.message import AssistantMessage
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.observability.tracing import Observability
 from pleiad.orchestration.subagents.group import SubagentGroup
 from pleiad.orchestration.subagents.subagent import Subagent
@@ -23,6 +23,7 @@ from pleiad.runtime.runner import Runner
 from pleiad.sandbox.policy import SandboxPolicy
 from pleiad.sandbox.sandbox import Sandbox
 from pleiad.sessions.recovery import ActionRef
+from pleiad.sessions.state import SessionState
 from pleiad.sessions.store import SessionStore
 from pleiad.skills.loader import SkillLoader
 from pleiad.tools.base import BaseTool, FunctionTool, ToolOutput
@@ -36,18 +37,9 @@ from pydantic import Field
 from pleiad_weave.agent.content_tools import ExecutionContent, WorkspaceResource
 from pleiad_weave.agent.graph_controls import GraphControls
 from pleiad_weave.capabilities.approval import with_approvals
-from pleiad_weave.capabilities.catalog import load_capabilities, refresh_capabilities
-from pleiad_weave.capabilities.mcp import load_mcp_configuration
-from pleiad_weave.capabilities.resources import (
-    ResourceDetail,
-    ResourceKind,
-    environment_detail,
-    model_credentials,
-    model_detail,
-    redact_value,
-    skill_detail,
-    tool_detail,
-)
+from pleiad_weave.capabilities.catalog import refresh_capabilities
+from pleiad_weave.capabilities.resource_catalog import ResourceCatalogService
+from pleiad_weave.capabilities.resources import ResourceDetail, ResourceKind
 from pleiad_weave.infrastructure.storage.memory import FactStore, MemoryFact
 from pleiad_weave.infrastructure.storage.model_inputs import (
     MAX_MODEL_SOURCE_PAGE_CHARS,
@@ -214,7 +206,7 @@ class WeaveAgents:
 
     def __init__(
         self,
-        models: Mapping[str, OpenAIModelClient | AnthropicModelClient],
+        models: Mapping[str, ModelClient],
         workspace: Path,
         manifest: Path,
         sandbox: Sandbox,
@@ -244,65 +236,33 @@ class WeaveAgents:
         self.facts = facts
         self.memory_recall_max_results = memory_recall_max_results
 
+    @property
+    def catalog(self) -> ResourceCatalogService:
+        """Bind a read-only resource catalog view over the current host dependencies."""
+        return ResourceCatalogService(
+            models=self.models,
+            workspace=self.workspace,
+            manifest=self.manifest,
+            sandbox=self.sandbox,
+            sandbox_policy=self.sandbox_policy,
+            approval_tool_codes=self.approval_tool_codes,
+        )
+
     async def resources(self) -> JsonObject:
         """Read available capability metadata without exposing credential values."""
-        snapshot = await refresh_capabilities(self.workspace, self.manifest, self.sandbox, self.sandbox_policy)
-        values: JsonObject = {
-            "models": [{"code": role, "name": model.model, "available": True} for role, model in self.models.items()],
-            "tools": [snapshot.tools.resolve(code).model_dump(mode="json") for code in snapshot.tools.codes()],
-            "skills": [descriptor.model_dump(mode="json") for descriptor, package in snapshot.skills.bindings.values()],
-            "environments": [
-                {"code": "workspace", "name": "Local workspace", "host_resource_id": "workspace", "available": True}
-            ],
-        }
-        credentials = tuple(secret for model in self.models.values() for secret in model_credentials(model))
-        redacted = redact_value(values, secrets=credentials)
-        if not isinstance(redacted, dict):
-            raise TypeError("Resource catalog must serialize to an object")
-        return redacted
+        return await self.catalog.resources()
 
     async def resource_detail(self, kind: ResourceKind, code: str) -> ResourceDetail:
         """Read one complete resource contract with credentials masked at the host boundary."""
-        credentials = tuple(secret for model in self.models.values() for secret in model_credentials(model))
-        if kind == "models":
-            model = self.models.get(code)
-            if model is None:
-                raise LookupError("The requested model is unavailable")
-            return model_detail(code, model, secrets=credentials)
-        if kind == "environments":
-            if code != "workspace":
-                raise LookupError("The requested environment is unavailable")
-            return environment_detail(self.workspace, self.sandbox, self.sandbox_policy, secrets=credentials)
-        if kind == "skills":
-            snapshot = await asyncio.to_thread(
-                load_capabilities, self.workspace, self.manifest, self.sandbox, self.sandbox_policy
-            )
-            if not snapshot.skills.contains(code):
-                raise LookupError("The requested Skill is unavailable")
-            return await asyncio.to_thread(skill_detail, snapshot.skills, code, secrets=credentials)
-        snapshot = await refresh_capabilities(self.workspace, self.manifest, self.sandbox, self.sandbox_policy)
-        if not snapshot.tools.contains(code):
-            raise LookupError("The requested Tool is unavailable")
-        tool = snapshot.tools.load(code)
-        configuration = await asyncio.to_thread(load_mcp_configuration, self.workspace)
-        connection = next((item for item in configuration.servers if code.startswith(f"mcp.{item.code}.")), None)
-        return tool_detail(tool, self.approval_tool_codes, connection, secrets=credentials)
+        return await self.catalog.resource_detail(kind, code)
 
     async def validate_space(self, space: Space) -> None:
         """Resolve every resource reference without expanding host authorization."""
-        if space.model_role not in self.models:
-            raise ValueError(f"Model role is unavailable: {space.model_role}")
-        if any(value != "workspace" for value in space.resource_bindings):
-            raise ValueError("The Space requests a resource outside the host allowlist")
-        snapshot = await refresh_capabilities(self.workspace, self.manifest, self.sandbox, self.sandbox_policy)
-        for code in space.tool_codes:
-            snapshot.tools.resolve(code)
-        for code in space.skill_codes:
-            snapshot.skills.resolve(code)
+        await self.catalog.validate_space(space)
 
     async def validate_configuration(self, configuration: SpaceConfiguration) -> None:
         """Validate host resource references before committing a Space mutation."""
-        await self.validate_space(Space(space_id="configuration-validation", **configuration.model_dump()))
+        await self.catalog.validate_configuration(configuration)
 
     async def router(self, attempt: RouteAttempt, event_sink: EventSink) -> RouterBinding:
         """Build a short, read-only router with host-owned input and revision context."""
@@ -328,104 +288,10 @@ class WeaveAgents:
 
         async def query(context: ToolContext, arguments: JsonObject) -> JsonObject:
             selected = QueryArguments.model_validate(arguments)
-            if selected.kind == "resources":
-                return await self.resources()
-            if selected.kind == "inputs":
-                current_inputs = await asyncio.to_thread(read_inputs)
-                end = selected.cursor + selected.limit
-                return {
-                    "items": [input_projection(item) for item in current_inputs[selected.cursor : end]],
-                    "total": len(current_inputs),
-                    "next_cursor": end if end < len(current_inputs) else None,
-                }
-            if selected.kind == "chat":
-                page = await asyncio.to_thread(
-                    self.store.messages, before_sequence=selected.before_sequence, limit=selected.limit
-                )
-                return page_projection(page, "message", tool="query_product")
-            if selected.kind == "spaces":
-                spaces = await asyncio.to_thread(self.store.list_spaces, cursor=selected.cursor, limit=selected.limit)
-                for space in spaces.items:
-                    versions[f"space:{space.space_id}"] = space.revision
-                return page_projection(spaces, "space", tool="query_product")
-            if selected.kind == "executions":
-                executions = await asyncio.to_thread(
-                    self.store.list_executions, cursor=selected.cursor, limit=selected.limit
-                )
-                for execution in executions.items:
-                    versions[f"execution:{execution.execution_id}"] = execution.revision
-                return page_projection(executions, "execution", tool="query_product")
-            if selected.kind == "attentions":
-                attentions = await asyncio.to_thread(
-                    self.store.attentions, cursor=selected.cursor, limit=selected.limit
-                )
-                for attention in attentions.items:
-                    versions[f"attention:{attention.attention_id}"] = attention.revision
-                return page_projection(attentions, "attention", tool="query_product")
-            if selected.kind == "snapshot":
-                current = await asyncio.to_thread(self.store.snapshot, limit=selected.limit)
-                for space in current.spaces.items:
-                    versions[f"space:{space.space_id}"] = space.revision
-                for execution in current.executions.items:
-                    versions[f"execution:{execution.execution_id}"] = execution.revision
-                for attention in current.attentions.items:
-                    versions[f"attention:{attention.attention_id}"] = attention.revision
-                return snapshot_projection(current)
-            if selected.id is None:
-                raise ToolError("weave.source_identity_required", "An object query requires its exact identity.")
-            source_id = selected.id
-            if selected.kind == "input":
-                item = await asyncio.to_thread(self.store.get_input, source_id)
-                if item is None:
-                    raise ToolError("weave.source_not_found", "The requested product input does not exist.")
-                return {
-                    "input": input_projection(item),
-                    **source_page(
-                        "input",
-                        item.input_id,
-                        item.content,
-                        start_char=selected.start_char,
-                        max_chars=selected.max_chars,
-                        expected_digest=selected.expected_digest,
-                        tool="query_product",
-                    ),
-                }
-            if selected.kind in {"message", "report"}:
-
-                def read_source() -> JsonObject:
-                    with self.store.transaction() as connection:
-                        if selected.kind == "message":
-                            row = connection.execute(
-                                "SELECT payload FROM chat_messages WHERE id=?", (selected.id,)
-                            ).fetchone()
-                            if row is None:
-                                raise ToolError("weave.source_not_found", "The requested chat message does not exist.")
-                            message = Message.model_validate_json(row["payload"])
-                            return source_query(self.store.project_message(connection, message), selected)
-                        report = self.store.load(connection, "reports", source_id, Report)
-                        if report is None:
-                            raise ToolError("weave.source_not_found", "The requested report does not exist.")
-                        return source_query(report, selected)
-
-                return await asyncio.to_thread(read_source)
-            if selected.kind == "artifact":
-                artifact = await asyncio.to_thread(self.store.get_artifact, selected.id)
-                if artifact is None:
-                    raise ToolError("weave.source_not_found", "The requested artifact does not exist.")
-                return source_query(
-                    ArtifactMetadata.model_validate(artifact.model_dump(exclude={"relative_path"})), selected
-                )
-            record: Space | Execution | Attention | None
-            if selected.kind == "space":
-                record = await asyncio.to_thread(self.store.get_space, selected.id)
-            elif selected.kind == "execution":
-                record = await asyncio.to_thread(self.store.get_execution, selected.id)
-            else:
-                record = await asyncio.to_thread(self.store.get_attention, selected.id)
-            if record is None:
-                raise ToolError("weave.source_not_found", "The requested product source does not exist.")
-            versions[f"{selected.kind}:{selected.id}"] = record.revision
-            return source_query(record, selected)
+            collection = await self.query_router_collection(selected, read_inputs, versions)
+            if collection is not None:
+                return collection
+            return await self.query_router_record(selected, versions)
 
         query_tool = FunctionTool(
             ToolDescriptor(
@@ -591,33 +457,7 @@ class WeaveAgents:
             if context.run_id is None or current is None or current.current_run_id != context.run_id:
                 raise ValueError("The input return does not belong to the current Worker")
             journal = await self.sessions.snapshot(execution.session_id)
-            calls = {value.call_id: value for value in journal.tool_calls if value.run_id == context.run_id}
-            pending = {
-                value.call_id
-                for value in calls.values()
-                if value.state in {"prepared", "running", "unknown"} and value.call_id != context.call_id
-            }
-            for step in journal.steps:
-                if step.step_id == context.step_id:
-                    for message in step.messages:
-                        if isinstance(message, AssistantMessage):
-                            pending.update(
-                                call.id
-                                for call in message.tool_calls
-                                if call.id != context.call_id
-                                and (
-                                    call.id not in calls
-                                    or calls[call.id].state not in {"succeeded", "failed", "cancelled"}
-                                )
-                            )
-            actions = tuple(
-                ActionRef(
-                    run_id=context.run_id,
-                    call_id=identity,
-                    operation_id=calls[identity].operation_id if identity in calls else None,
-                )
-                for identity in sorted(pending)
-            )
+            actions = unsettled_worker_actions(journal, context)
             if selected.unknown_effects and not actions:
                 raise ToolError(
                     "weave.handback_action_required", "Unknown effects require an unsettled SDK action identity."
@@ -661,107 +501,7 @@ class WeaveAgents:
 
         async def query_work(context: ToolContext, arguments: JsonObject) -> JsonObject:
             selected = WorkQueryArguments.model_validate(arguments)
-
-            def read() -> JsonObject:
-                with self.store.transaction() as connection:
-                    current = self.store.require(connection, "executions", execution.execution_id, Execution)
-                    responsibilities = tuple(
-                        value
-                        for value in self.store.records(connection, "input_dispositions", InputDisposition)
-                        if value.target_execution_id == execution.execution_id
-                    )
-                    messages = execution_content.source_messages(connection)
-                    observations = tuple(
-                        value
-                        for value in self.store.records(connection, "tool_results", ToolResultDetail)
-                        if value.execution_id == execution.execution_id
-                    )
-                    inputs = tuple(
-                        value
-                        for value in self.store.records(connection, "inbox_items", InboxItem)
-                        if value.target_kind == "execution" and value.target_id == execution.execution_id
-                    )
-                    if selected.kind != "overview":
-                        if selected.id is None:
-                            raise ToolError(
-                                "weave.source_identity_required", "A source page requires its exact identity."
-                            )
-                        content: str | None = None
-                        if selected.kind == "input":
-                            item = next((value for value in inputs if value.input_id == selected.id), None)
-                            content = None if item is None else item.content
-                        elif selected.kind == "message":
-                            message = next((value for value in messages if value.message_id == selected.id), None)
-                            if message is not None:
-                                content = self.store.project_message(connection, message).model_dump_json()
-                        elif selected.kind == "execution" and selected.id == execution.execution_id:
-                            content = current.model_dump_json()
-                        elif selected.kind == "space" and selected.id == execution.space_id:
-                            content = execution.config_snapshot.model_dump_json()
-                        elif selected.kind == "objective" and selected.id == execution.execution_id:
-                            content = execution.objective
-                        elif selected.kind == "disposition":
-                            disposition = next(
-                                (
-                                    value
-                                    for value in responsibilities
-                                    if stable_id(f"disposition/{value.origin_input_id}/{value.target_execution_id}")
-                                    == selected.id
-                                ),
-                                None,
-                            )
-                            content = None if disposition is None else disposition.model_dump_json()
-                        elif selected.kind == "fact":
-                            fact = next((value for value in recalled if value.memory_id == selected.id), None)
-                            content = None if fact is None else fact.content
-                        if content is None:
-                            raise ToolError(
-                                "weave.source_not_found", "The source is outside this Execution's accepted scope."
-                            )
-                        return source_page(
-                            selected.kind,
-                            selected.id,
-                            content,
-                            start_char=selected.start_char,
-                            max_chars=selected.max_chars,
-                            expected_digest=selected.expected_digest,
-                            tool="query_work",
-                        )
-                    end = selected.cursor + selected.limit
-                    return {
-                        "execution": record_projection(current, "execution", current.execution_id, tool="query_work"),
-                        "responsibilities": [
-                            record_projection(
-                                value,
-                                "disposition",
-                                stable_id(f"disposition/{value.origin_input_id}/{value.target_execution_id}"),
-                                tool="query_work",
-                            )
-                            for value in responsibilities[selected.cursor : end]
-                        ],
-                        "messages": [
-                            record_projection(
-                                self.store.project_message(connection, value),
-                                "message",
-                                value.message_id,
-                                tool="query_work",
-                            )
-                            for value in messages[selected.cursor : end]
-                        ],
-                        "inputs": [input_projection(value) for value in inputs[selected.cursor : end]],
-                        "tool_results": [
-                            value.model_dump(mode="json", exclude={"text"})
-                            for value in observations[selected.cursor : end]
-                        ],
-                        "next_cursor": end
-                        if end < max(len(messages), len(responsibilities), len(observations), len(inputs))
-                        else None,
-                        "total_inputs": len(inputs),
-                        "total_messages": len(messages),
-                        "total_responsibilities": len(responsibilities),
-                    }
-
-            return await asyncio.to_thread(read)
+            return await asyncio.to_thread(self.read_worker_query, execution, execution_content, recalled, selected)
 
         async def search(context: ToolContext, arguments: JsonObject) -> JsonObject:
             selected = SearchArguments.model_validate(arguments)
@@ -900,11 +640,263 @@ class WeaveAgents:
         )
         return WorkerBinding(agent, runner, group, context, graph, ready)
 
+    async def query_router_collection(
+        self,
+        selected: QueryArguments,
+        read_inputs: Callable[[], tuple[InboxItem, ...]],
+        versions: dict[str, int],
+    ) -> JsonObject | None:
+        """Handle read-only collection and snapshot queries for the Router."""
+        if selected.kind == "resources":
+            return await self.resources()
+        if selected.kind == "inputs":
+            current_inputs = await asyncio.to_thread(read_inputs)
+            end = selected.cursor + selected.limit
+            return {
+                "items": [input_projection(item) for item in current_inputs[selected.cursor : end]],
+                "total": len(current_inputs),
+                "next_cursor": end if end < len(current_inputs) else None,
+            }
+        if selected.kind == "chat":
+            page = await asyncio.to_thread(
+                self.store.messages, before_sequence=selected.before_sequence, limit=selected.limit
+            )
+            return page_projection(page, "message", tool="query_product")
+        if selected.kind == "spaces":
+            spaces = await asyncio.to_thread(self.store.list_spaces, cursor=selected.cursor, limit=selected.limit)
+            for space in spaces.items:
+                versions[f"space:{space.space_id}"] = space.revision
+            return page_projection(spaces, "space", tool="query_product")
+        if selected.kind == "executions":
+            executions = await asyncio.to_thread(
+                self.store.list_executions, cursor=selected.cursor, limit=selected.limit
+            )
+            for execution in executions.items:
+                versions[f"execution:{execution.execution_id}"] = execution.revision
+            return page_projection(executions, "execution", tool="query_product")
+        if selected.kind == "attentions":
+            attentions = await asyncio.to_thread(self.store.attentions, cursor=selected.cursor, limit=selected.limit)
+            for attention in attentions.items:
+                versions[f"attention:{attention.attention_id}"] = attention.revision
+            return page_projection(attentions, "attention", tool="query_product")
+        if selected.kind == "snapshot":
+            current = await asyncio.to_thread(self.store.snapshot, limit=selected.limit)
+            for space in current.spaces.items:
+                versions[f"space:{space.space_id}"] = space.revision
+            for execution in current.executions.items:
+                versions[f"execution:{execution.execution_id}"] = execution.revision
+            for attention in current.attentions.items:
+                versions[f"attention:{attention.attention_id}"] = attention.revision
+            return snapshot_projection(current)
+        return None
+
+    async def query_router_record(self, selected: QueryArguments, versions: dict[str, int]) -> JsonObject:
+        """Handle single-object read queries for the Router with read-version tracking."""
+        if selected.id is None:
+            raise ToolError("weave.source_identity_required", "An object query requires its exact identity.")
+        source_id = selected.id
+        if selected.kind == "input":
+            item = await asyncio.to_thread(self.store.get_input, source_id)
+            if item is None:
+                raise ToolError("weave.source_not_found", "The requested product input does not exist.")
+            return {
+                "input": input_projection(item),
+                **source_page(
+                    "input",
+                    item.input_id,
+                    item.content,
+                    start_char=selected.start_char,
+                    max_chars=selected.max_chars,
+                    expected_digest=selected.expected_digest,
+                    tool="query_product",
+                ),
+            }
+        if selected.kind in {"message", "report"}:
+            return await asyncio.to_thread(self.read_router_message_or_report, selected, source_id)
+        if selected.kind == "artifact":
+            artifact = await asyncio.to_thread(self.store.get_artifact, source_id)
+            if artifact is None:
+                raise ToolError("weave.source_not_found", "The requested artifact does not exist.")
+            return source_query(
+                ArtifactMetadata.model_validate(artifact.model_dump(exclude={"relative_path"})), selected
+            )
+        record: Space | Execution | Attention | None
+        if selected.kind == "space":
+            record = await asyncio.to_thread(self.store.get_space, source_id)
+        elif selected.kind == "execution":
+            record = await asyncio.to_thread(self.store.get_execution, source_id)
+        else:
+            record = await asyncio.to_thread(self.store.get_attention, source_id)
+        if record is None:
+            raise ToolError("weave.source_not_found", "The requested product source does not exist.")
+        versions[f"{selected.kind}:{source_id}"] = record.revision
+        return source_query(record, selected)
+
+    def read_router_message_or_report(self, selected: QueryArguments, source_id: str) -> JsonObject:
+        """Read one persisted chat message or report inside a product read transaction."""
+        with self.store.transaction() as connection:
+            if selected.kind == "message":
+                row = connection.execute("SELECT payload FROM chat_messages WHERE id=?", (source_id,)).fetchone()
+                if row is None:
+                    raise ToolError("weave.source_not_found", "The requested chat message does not exist.")
+                message = Message.model_validate_json(row["payload"])
+                return source_query(self.store.project_message(connection, message), selected)
+            report = self.store.load(connection, "reports", source_id, Report)
+            if report is None:
+                raise ToolError("weave.source_not_found", "The requested report does not exist.")
+            return source_query(report, selected)
+
+    def read_worker_query(
+        self,
+        execution: Execution,
+        execution_content: ExecutionContent,
+        recalled: tuple[MemoryFact, ...],
+        selected: WorkQueryArguments,
+    ) -> JsonObject:
+        """Read either an Execution overview or one bounded source page for a Worker."""
+        with self.store.transaction() as connection:
+            current = self.store.require(connection, "executions", execution.execution_id, Execution)
+            responsibilities = tuple(
+                value
+                for value in self.store.records(connection, "input_dispositions", InputDisposition)
+                if value.target_execution_id == execution.execution_id
+            )
+            messages = execution_content.source_messages(connection)
+            observations = tuple(
+                value
+                for value in self.store.records(connection, "tool_results", ToolResultDetail)
+                if value.execution_id == execution.execution_id
+            )
+            inputs = tuple(
+                value
+                for value in self.store.records(connection, "inbox_items", InboxItem)
+                if value.target_kind == "execution" and value.target_id == execution.execution_id
+            )
+            if selected.kind != "overview":
+                return self.read_worker_source_page(
+                    connection, execution, current, responsibilities, messages, inputs, recalled, selected
+                )
+            end = selected.cursor + selected.limit
+            return {
+                "execution": record_projection(current, "execution", current.execution_id, tool="query_work"),
+                "responsibilities": [
+                    record_projection(
+                        value,
+                        "disposition",
+                        stable_id(f"disposition/{value.origin_input_id}/{value.target_execution_id}"),
+                        tool="query_work",
+                    )
+                    for value in responsibilities[selected.cursor : end]
+                ],
+                "messages": [
+                    record_projection(
+                        self.store.project_message(connection, value),
+                        "message",
+                        value.message_id,
+                        tool="query_work",
+                    )
+                    for value in messages[selected.cursor : end]
+                ],
+                "inputs": [input_projection(value) for value in inputs[selected.cursor : end]],
+                "tool_results": [
+                    value.model_dump(mode="json", exclude={"text"}) for value in observations[selected.cursor : end]
+                ],
+                "next_cursor": end
+                if end < max(len(messages), len(responsibilities), len(observations), len(inputs))
+                else None,
+                "total_inputs": len(inputs),
+                "total_messages": len(messages),
+                "total_responsibilities": len(responsibilities),
+            }
+
+    def read_worker_source_page(
+        self,
+        connection: sqlite3.Connection,
+        execution: Execution,
+        current: Execution,
+        responsibilities: tuple[InputDisposition, ...],
+        messages: tuple[Message, ...],
+        inputs: tuple[InboxItem, ...],
+        recalled: tuple[MemoryFact, ...],
+        selected: WorkQueryArguments,
+    ) -> JsonObject:
+        """Resolve one authorized Worker source identity and return its bounded page."""
+        if selected.id is None:
+            raise ToolError("weave.source_identity_required", "A source page requires its exact identity.")
+        content: str | None = None
+        if selected.kind == "input":
+            item = next((value for value in inputs if value.input_id == selected.id), None)
+            content = None if item is None else item.content
+        elif selected.kind == "message":
+            message = next((value for value in messages if value.message_id == selected.id), None)
+            if message is not None:
+                content = self.store.project_message(connection, message).model_dump_json()
+        elif selected.kind == "execution" and selected.id == execution.execution_id:
+            content = current.model_dump_json()
+        elif selected.kind == "space" and selected.id == execution.space_id:
+            content = execution.config_snapshot.model_dump_json()
+        elif selected.kind == "objective" and selected.id == execution.execution_id:
+            content = execution.objective
+        elif selected.kind == "disposition":
+            disposition = next(
+                (
+                    value
+                    for value in responsibilities
+                    if stable_id(f"disposition/{value.origin_input_id}/{value.target_execution_id}") == selected.id
+                ),
+                None,
+            )
+            content = None if disposition is None else disposition.model_dump_json()
+        elif selected.kind == "fact":
+            fact = next((value for value in recalled if value.memory_id == selected.id), None)
+            content = None if fact is None else fact.content
+        if content is None:
+            raise ToolError("weave.source_not_found", "The source is outside this Execution's accepted scope.")
+        return source_page(
+            selected.kind,
+            selected.id,
+            content,
+            start_char=selected.start_char,
+            max_chars=selected.max_chars,
+            expected_digest=selected.expected_digest,
+            tool="query_work",
+        )
+
     async def aclose(self) -> None:
         """Close model transports from their single product owner."""
         async with asyncio.TaskGroup() as group:
             for model in self.models.values():
                 group.create_task(model.aclose())
+
+
+def unsettled_worker_actions(journal: SessionState, context: ToolContext) -> tuple[ActionRef, ...]:
+    """Collect unsettled SDK tool calls from the active Worker step for handback evidence."""
+    if context.run_id is None:
+        return ()
+    calls = {value.call_id: value for value in journal.tool_calls if value.run_id == context.run_id}
+    pending = {
+        value.call_id
+        for value in calls.values()
+        if value.state in {"prepared", "running", "unknown"} and value.call_id != context.call_id
+    }
+    for step in journal.steps:
+        if step.step_id == context.step_id:
+            for message in step.messages:
+                if isinstance(message, AssistantMessage):
+                    pending.update(
+                        call.id
+                        for call in message.tool_calls
+                        if call.id != context.call_id
+                        and (call.id not in calls or calls[call.id].state not in {"succeeded", "failed", "cancelled"})
+                    )
+    return tuple(
+        ActionRef(
+            run_id=context.run_id,
+            call_id=identity,
+            operation_id=calls[identity].operation_id if identity in calls else None,
+        )
+        for identity in sorted(pending)
+    )
 
 
 def source_query(record: ContractModel, selected: QueryArguments) -> JsonObject:

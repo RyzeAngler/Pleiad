@@ -1,7 +1,5 @@
 import asyncio
-import fcntl
 import logging
-import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -36,6 +34,7 @@ from pleiad_weave.agent.graph_controls import GraphControls
 from pleiad_weave.agent.weave import CompletionDraft, RouteDraft, WeaveAgents, WorkerBinding
 from pleiad_weave.application.recovery import observe_command_actions
 from pleiad_weave.application.verification import verify_delivery
+from pleiad_weave.infrastructure.lock import FileOwnerLock, OwnerLock
 from pleiad_weave.infrastructure.metrics import ProductMetrics
 from pleiad_weave.infrastructure.storage.model_inputs import MODEL_INPUT_QUEUE_BYTES, input_envelope
 from pleiad_weave.infrastructure.storage.observations import DirectoryObserver
@@ -104,6 +103,7 @@ class ExecutionService:
         *,
         max_workers: int = 3,
         observer: DirectoryObserver | None = None,
+        owner_lock: OwnerLock | None = None,
     ) -> None:
         """Bind product owners separately from SDK invocation mechanisms."""
         if max_workers < 1:
@@ -118,7 +118,9 @@ class ExecutionService:
         self.max_workers = max_workers
         self.admission_open = False
         self.closing = False
-        self.owner_descriptor: int | None = None
+        self.owner_lock: OwnerLock = (
+            FileOwnerLock(self.store.path.with_suffix(".owner.lock")) if owner_lock is None else owner_lock
+        )
         self.scheduler: asyncio.Task[None] | None = None
         self.scheduler_ready = asyncio.Event()
         self.group: asyncio.TaskGroup | None = None
@@ -139,29 +141,16 @@ class ExecutionService:
         return (
             self.admission_open
             and not self.closing
-            and self.owner_descriptor is not None
+            and self.owner_lock.held
             and self.scheduler is not None
             and not self.scheduler.done()
         )
-
-    def acquire_owner(self) -> int:
-        """Acquire the process owner lock before recovering or accepting work."""
-        descriptor = os.open(self.store.path.with_suffix(".owner.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            os.close(descriptor)
-            raise SystemFault("weave.workspace_in_use", "Another service owns this workspace.") from error
-        except OSError:
-            os.close(descriptor)
-            raise
-        return descriptor
 
     async def start(self) -> None:
         """Take ownership and reconstruct persisted work before opening admission."""
         if self.ready:
             return
-        self.owner_descriptor = await asyncio.to_thread(self.acquire_owner)
+        await asyncio.to_thread(self.owner_lock.acquire)
         try:
             await self.recover()
             self.closing = False
@@ -172,8 +161,7 @@ class ExecutionService:
                 await self.scheduler
             self.admission_open = True
         except BaseException:
-            os.close(self.owner_descriptor)
-            self.owner_descriptor = None
+            self.owner_lock.release()
             raise
 
     async def shutdown(self) -> None:
@@ -196,9 +184,7 @@ class ExecutionService:
                 try:
                     await self.agents.aclose()
                 finally:
-                    if self.owner_descriptor is not None:
-                        os.close(self.owner_descriptor)
-                        self.owner_descriptor = None
+                    self.owner_lock.release()
 
     async def submit(self, request: ChatMessageRequest) -> MessageReceipt:
         """Commit one main-chat message and wake its actual input owners."""

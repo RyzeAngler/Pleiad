@@ -27,18 +27,24 @@ import { navigate, paneIdentity, readRoute, routeIdentity } from "./projection";
 import { useProduct, useRecord } from "./useProduct";
 import {
   AttentionCard,
-  AttentionsWorkspace,
-  ContentWorkspace,
   CopyButton,
+  Empty,
   HandbackEvidence,
   Modal,
-  Empty,
-  ExecutionWorkspace,
+} from "./components/WorkspacePrimitives";
+import {
+  AttentionsWorkspace,
+  ContentWorkspace,
+} from "./features/content/ContentAndAttentions";
+import { ExecutionWorkspace } from "./features/executions/ExecutionWorkspace";
+import {
   ResourcesWorkspace,
   SettingsWorkspace,
+} from "./features/resources/ResourcesSection";
+import {
   SpacesWorkspace,
   SpaceWorkspace,
-} from "./Workspace";
+} from "./features/spaces/SpacesSection";
 import type {
   Attachment,
   Attention,

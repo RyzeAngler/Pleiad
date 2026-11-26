@@ -18,6 +18,7 @@ from pleiad.models.providers import openai
 from pleiad.orchestration.graph.state import NodeStatus
 from pleiad.runtime.policy import HostPolicy
 from pleiad.runtime.runner import Runner
+from pleiad.sandbox.backends.oci import OciSandbox
 from pleiad.sandbox.backends.process import ProcessResult
 from pleiad.tools.base import ToolFailure
 from pleiad.tools.contracts import ToolContext
@@ -131,6 +132,7 @@ def test_workspace_tool_runs_through_sdk_oci_without_importing_user_code(
             "tools:\n  - name: count\n    code: custom.count\n    description: Count items\nskills: []\n"
         )
         process = ScriptProcess()
+        assert isinstance(service.agents.sandbox.backend, OciSandbox)
         service.agents.sandbox.backend.process_executor = process
         service.agents.sandbox.backend.requires_runtime_binary = False
         try:
@@ -175,6 +177,7 @@ def test_workspace_tool_rejects_invalid_results_and_preserves_process_failure_di
             "tools:\n  - name: count\n    code: custom.count\n    description: Count items\nskills: []\n"
         )
         process = ScriptProcess(stdout, exit_code)
+        assert isinstance(service.agents.sandbox.backend, OciSandbox)
         service.agents.sandbox.backend.process_executor = process
         service.agents.sandbox.backend.requires_runtime_binary = False
         try:

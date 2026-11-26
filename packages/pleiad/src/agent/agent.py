@@ -5,8 +5,7 @@ from jsonschema import SchemaError
 from pleiad.agent.errors import AgentConfigurationError
 from pleiad.agent.policy import AgentPolicyHints
 from pleiad.contracts import JsonSchema, SkillRef, ToolRef, freeze_json_object
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.schemas import validate_json_schema
 from pleiad.tools.contracts import default_tool_refs
 
@@ -18,7 +17,7 @@ class Agent:
     """Reusable Agent recipe containing only immutable declarations and refs."""
 
     name: str
-    model: OpenAIModelClient | AnthropicModelClient
+    model: ModelClient
     prompt: str
     tools: tuple[ToolRef, ...] = field(default_factory=default_tool_refs)
     skills: tuple[SkillRef, ...] = ()
@@ -31,8 +30,8 @@ class Agent:
             raise AgentConfigurationError("Agent name must not be blank.")
         if len(self.name) > 256:
             raise AgentConfigurationError("Agent name must not exceed 256 characters.")
-        if not isinstance(self.model, OpenAIModelClient | AnthropicModelClient):
-            raise AgentConfigurationError("Agent model must be an OpenAIModelClient or AnthropicModelClient.")
+        if not isinstance(self.model, ModelClient):
+            raise AgentConfigurationError("Agent model must implement ModelClient.")
         if not self.prompt.strip():
             raise AgentConfigurationError("Agent prompt must not be blank.")
         explicit_tool_codes = tuple(ref.code for ref in self.tools)

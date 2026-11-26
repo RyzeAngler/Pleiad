@@ -7,9 +7,9 @@ from pleiad.contracts import JsonObject
 from pleiad.messages.images import ResolvedImage
 from pleiad.models.images.adapter import ImageReply, image_data_url
 from pleiad.models.images.contracts import (
+    BaseImageRequest,
     ImageCapabilities,
     ImageEditRequest,
-    ImageGenerationRequest,
     ImageResponse,
     ImageSource,
     ImageUsage,
@@ -84,7 +84,7 @@ class VolcengineImageAdapter:
         character_reference="unverified", mask_edit="unsupported", transparent_output="unsupported"
     )
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Validate native semantics before the host authorizes reference reads."""
         if model not in {FLASH_MODEL, PRO_MODEL}:
             raise ValueError("this adapter requires a supported Seedream 5.0 Flash or Pro model")
@@ -129,7 +129,7 @@ class VolcengineImageAdapter:
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit generation or reference editing as one native JSON request."""

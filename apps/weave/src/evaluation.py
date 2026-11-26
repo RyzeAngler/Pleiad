@@ -13,8 +13,7 @@ from pleiad.contracts import CapabilityGrants, ContractModel, JsonObject, ToolRe
 from pleiad.errors.base import PleiadError
 from pleiad.events.contracts import Event
 from pleiad.events.runtime import ToolStartedEvent
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.observability.tracing import Observability
 from pleiad.runtime.limits import RunLimits
 from pleiad.runtime.policy import HostPolicy
@@ -231,7 +230,7 @@ def compare_reports(baseline: EvaluationReport, candidate: EvaluationReport) -> 
 
 async def evaluate_case(
     case: EvaluationCase,
-    model: OpenAIModelClient | AnthropicModelClient,
+    model: ModelClient,
     settings: Settings,
     observability: Observability | None = None,
 ) -> CaseResult:

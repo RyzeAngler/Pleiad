@@ -1,5 +1,3 @@
-"""Configured sandbox image references."""
-
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path

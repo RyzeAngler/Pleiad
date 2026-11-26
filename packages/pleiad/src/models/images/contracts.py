@@ -44,12 +44,8 @@ class ImageClientSettings(ContractModel):
         return value
 
 
-class ImageGenerationRequest(ContractModel):
-    """Validate provider-neutral input for one synchronous image operation.
-
-    Provider options are validated by the selected native adapter. Unspecified
-    output format and automatic size, quality and background use provider defaults.
-    """
+class BaseImageRequest(ContractModel):
+    """Shared validated fields for synchronous image generation and edit operations."""
 
     operation_id: str = Field(min_length=1, max_length=256)
     prompt: str = Field(min_length=1, max_length=32_000)
@@ -75,21 +71,44 @@ class ImageGenerationRequest(ContractModel):
             raise ValueError("transparent output requires png or webp")
         return self
 
+    @property
+    def operation_kind(self) -> Literal["generate", "edit"]:
+        """Identify the concrete image operation kind for request digesting."""
+        return "generate"
+
     def payload_digest(self) -> str:
         """Hash operation semantics independently of the operation identity."""
         content = self.model_dump(mode="json", exclude={"operation_id"})
-        content["operation"] = "edit" if isinstance(self, ImageEditRequest) else "generate"
+        content["operation"] = self.operation_kind
         encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-class ImageEditRequest(ImageGenerationRequest):
+class ImageGenerationRequest(BaseImageRequest):
+    """Validate provider-neutral input for one synchronous image generation operation.
+
+    Provider options are validated by the selected native adapter. Unspecified
+    output format and automatic size, quality and background use provider defaults.
+    """
+
+    @property
+    def operation_kind(self) -> Literal["generate", "edit"]:
+        """Identify generation operations in request digests."""
+        return "generate"
+
+
+class ImageEditRequest(BaseImageRequest):
     """Validate ordered references and a mask anchored to the first source image."""
 
     references: tuple[ImageReference, ...] = Field(min_length=1, max_length=16)
     base_reference: ImageReference
     mask: ImageReference | None = None
     reference_kind: Literal["general", "character"] = "general"
+
+    @property
+    def operation_kind(self) -> Literal["generate", "edit"]:
+        """Identify edit operations in request digests."""
+        return "edit"
 
     @model_validator(mode="after")
     def validate_references(self) -> Self:

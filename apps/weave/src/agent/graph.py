@@ -3,8 +3,7 @@ from collections.abc import Mapping
 from pleiad.agent.agent import Agent
 from pleiad.context.selection.models import ContextBlock
 from pleiad.contracts import SkillRef, ToolRef
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.orchestration.graph.graph import Graph
 from pleiad.orchestration.graph.node import Node
 from pleiad.runtime.runner import Runner
@@ -16,7 +15,7 @@ from pleiad_weave.agent.prompt import build_node_prompt
 
 def build_graph(
     spec: GraphSpec,
-    models: Mapping[str, OpenAIModelClient | AnthropicModelClient],
+    models: Mapping[str, ModelClient],
     runner: Runner,
     *,
     session_store: SessionStore,

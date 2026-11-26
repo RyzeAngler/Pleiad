@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncIterator, Mapping
 from importlib import import_module
 from typing import Literal, Protocol, runtime_checkable
@@ -8,8 +7,11 @@ from pydantic import SecretStr, ValidationError
 from pleiad.contracts import JsonValue
 from pleiad.models.binding import binding_fingerprint
 from pleiad.models.errors import ModelConfigurationError, ModelRequestError
+from pleiad.models.input import ModelInput
+from pleiad.models.openai.adapter import OpenAIStreamAccumulator, openai_request
 from pleiad.models.openai.request import OpenAIRequest, parse_request
 from pleiad.models.openai.response import OpenAIResponse, OpenAIStreamChunk
+from pleiad.models.result import ModelResult, ModelStreamEvent, ModelStreamEventKind
 
 
 @runtime_checkable
@@ -28,6 +30,10 @@ class OpenAIProviderPort(Protocol):
 
 class OpenAIModelClient:
     """OpenAI protocol client backed by a selected vendor SDK."""
+
+    protocol: Literal["openai"] = "openai"
+    binding_fingerprint: str = ""
+    image_input: Literal["supported", "unsupported", "unverified"] = "unverified"
 
     def __init__(
         self,
@@ -66,12 +72,11 @@ class OpenAIModelClient:
             raise ValueError("timeout_seconds must be positive")
         if max_retries < 0:
             raise ValueError("max_retries must not be negative")
+        self.protocol: Literal["openai"] = "openai"
         self.provider = provider
         self.model = model
         self.api_key = api_key if isinstance(api_key, SecretStr) else SecretStr(api_key)
-        self.base_url = base_url
-        if self.base_url is None and provider == "openai":
-            self.base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        self.base_url = "https://api.openai.com/v1" if base_url is None and provider == "openai" else base_url
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.provider_options = dict(provider_options) if provider_options is not None else {}
@@ -110,6 +115,22 @@ class OpenAIModelClient:
         streamed = parsed.model_copy(update={"stream": True})
         async for chunk in self.binding.stream(streamed):
             yield chunk
+
+    async def complete_input(self, model_input: ModelInput) -> ModelResult:
+        """Project and complete one provider-neutral model request."""
+        response = await self.complete(openai_request(self.model, model_input))
+        return response.to_result(provider=self.provider)
+
+    async def stream_input(self, model_input: ModelInput) -> AsyncIterator[ModelStreamEvent]:
+        """Project and stream normalized deltas ending with one completed ModelResult."""
+        accumulator = OpenAIStreamAccumulator(self.model, self.provider)
+        request = openai_request(self.model, model_input).model_copy(update={"stream_options": {"include_usage": True}})
+        async for chunk in self.stream(request):
+            accumulator.add(chunk)
+            for event in chunk.events():
+                if event.kind is not ModelStreamEventKind.COMPLETED:
+                    yield event
+        yield ModelStreamEvent(ModelStreamEventKind.COMPLETED, result=accumulator.result())
 
     async def aclose(self) -> None:
         """Close the selected provider operation."""

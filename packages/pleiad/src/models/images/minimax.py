@@ -7,9 +7,9 @@ from pleiad.contracts import JsonObject
 from pleiad.messages.images import ResolvedImage
 from pleiad.models.images.adapter import ImageReply, image_data_url
 from pleiad.models.images.contracts import (
+    BaseImageRequest,
     ImageCapabilities,
     ImageEditRequest,
-    ImageGenerationRequest,
     ImageResponse,
     ImageSource,
     ImageUsage,
@@ -121,7 +121,7 @@ class MiniMaxImageAdapter:
         transparent_output="unsupported",
     )
 
-    def validate(self, model: str, request: ImageGenerationRequest) -> None:
+    def validate(self, model: str, request: BaseImageRequest) -> None:
         """Reject unsupported native semantics before the host authorizes asset reads."""
         options = MiniMaxImageOptions.model_validate(request.provider_options)
         if request.output_format is not None or request.quality != "auto" or request.background != "auto":
@@ -159,7 +159,7 @@ class MiniMaxImageAdapter:
         self,
         client: httpx.AsyncClient,
         model: str,
-        request: ImageGenerationRequest,
+        request: BaseImageRequest,
         images: tuple[ResolvedImage, ...],
     ) -> ImageReply:
         """Submit once and normalize successful native sources without downloading them."""

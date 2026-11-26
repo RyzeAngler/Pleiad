@@ -1,5 +1,3 @@
-"""Read reviewed assets bundled in the Weave application distribution."""
-
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.resources import as_file, files

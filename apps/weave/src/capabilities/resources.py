@@ -7,6 +7,7 @@ from pleiad.contracts import ContractModel, JsonObject, JsonValue
 from pleiad.mcp.tool import McpTool
 from pleiad.models.anthropic.client import AnthropicModelClient
 from pleiad.models.binding import credential_field, credential_values
+from pleiad.models.input import ModelClient
 from pleiad.models.openai.client import OpenAIModelClient
 from pleiad.sandbox.policy import SandboxPolicy
 from pleiad.sandbox.sandbox import Sandbox
@@ -145,19 +146,47 @@ def safe_detail(detail: ResourceDetail, *, secrets: tuple[str, ...] = ()) -> Res
     )
 
 
-def model_credentials(model: OpenAIModelClient | AnthropicModelClient) -> tuple[str, ...]:
+def model_credentials(model: ModelClient) -> tuple[str, ...]:
     """Collect configured credentials for masking aliases in descriptive resource text."""
-    key = model.api_key.get_secret_value()
+    if not isinstance(model, OpenAIModelClient | AnthropicModelClient):
+        return ()
+    api_key = getattr(model, "api_key", None)
+    key = api_key.get_secret_value() if api_key is not None else ""
+    headers = getattr(model, "headers", {})
+    provider_options = getattr(model, "provider_options", {})
     return (
         *((key,) if key else ()),
-        *credential_values({"headers": dict(model.headers), "provider_options": model.provider_options}),
+        *credential_values({"headers": dict(headers), "provider_options": provider_options}),
     )
 
 
-def model_detail(
-    role: str, model: OpenAIModelClient | AnthropicModelClient, *, secrets: tuple[str, ...] = ()
-) -> ResourceDetail:
+def model_has_credentials(model: ModelClient) -> bool:
+    """Return whether the model binding currently holds a non-empty API credential."""
+    if not isinstance(model, OpenAIModelClient | AnthropicModelClient):
+        return False
+    api_key = getattr(model, "api_key", None)
+    return bool(api_key.get_secret_value()) if api_key is not None else False
+
+
+def model_detail(role: str, model: ModelClient, *, secrets: tuple[str, ...] = ()) -> ResourceDetail:
     """Read the configured public model client without contacting its provider."""
+    configuration: JsonObject = {
+        "role": role,
+        "protocol": model.protocol,
+        "provider": model.provider,
+        "model": model.model,
+    }
+    if isinstance(model, OpenAIModelClient | AnthropicModelClient):
+        configuration.update(
+            {
+                "base_url": model.base_url,
+                "timeout_seconds": model.timeout_seconds,
+                "max_retries": model.max_retries,
+                "provider_options": model.provider_options,
+                "headers": dict(model.headers),
+                "api_key": MASK if model.api_key.get_secret_value() else None,
+            }
+        )
     return safe_detail(
         ResourceDetail(
             kind="models",
@@ -165,18 +194,7 @@ def model_detail(
             name=model.model,
             configuration_location=".env",
             metadata={"role": role},
-            configuration={
-                "role": role,
-                "protocol": "openai" if isinstance(model, OpenAIModelClient) else "anthropic",
-                "provider": model.provider,
-                "model": model.model,
-                "base_url": model.base_url,
-                "timeout_seconds": model.timeout_seconds,
-                "max_retries": model.max_retries,
-                "provider_options": model.provider_options,
-                "headers": dict(model.headers),
-                "api_key": MASK if model.api_key.get_secret_value() else None,
-            },
+            configuration=configuration,
         ),
         secrets=(*secrets, *model_credentials(model)),
     )

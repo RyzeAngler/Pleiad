@@ -3,7 +3,7 @@ from pleiad.contracts import JsonObject
 
 from pleiad_weave.api.dependencies import get_service
 from pleiad_weave.application.service import ExecutionService
-from pleiad_weave.capabilities.resources import ResourceDetail, ResourceKind, ResourceSummary
+from pleiad_weave.capabilities.resources import ResourceDetail, ResourceKind, ResourceSummary, model_has_credentials
 from pleiad_weave.infrastructure.storage.product import JSON_OBJECT
 
 router = APIRouter(prefix="/v1")
@@ -76,7 +76,7 @@ async def settings(service: ExecutionService = service_dependency) -> JsonObject
                     "role": role,
                     "model": model.model,
                     "provider": model.provider,
-                    "credentials_configured": bool(model.api_key.get_secret_value()),
+                    "credentials_configured": model_has_credentials(model),
                 }
                 for role, model in service.agents.models.items()
             ],

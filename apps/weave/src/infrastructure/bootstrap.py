@@ -1,5 +1,4 @@
-from pleiad.models.anthropic.client import AnthropicModelClient
-from pleiad.models.openai.client import OpenAIModelClient
+from pleiad.models.input import ModelClient
 from pleiad.observability.tracing import Observability
 from pleiad.sandbox.backends.oci import OciSandbox
 from pleiad.sandbox.sandbox import Sandbox
@@ -41,7 +40,7 @@ def create_application(
     details = ProductDetails(store)
     sandbox = Sandbox(OciSandbox(selected.sandbox_runtime, observability=telemetry))
     load_capabilities(selected.workspace, selected.resolved_capability_file, sandbox, policy)
-    models: dict[str, OpenAIModelClient | AnthropicModelClient] = {"text": create_model(selected)}
+    models: dict[str, ModelClient] = {"text": create_model(selected)}
     for role, name in (("vision", selected.llm_vision_model), ("speech", selected.llm_speech_model)):
         if name is not None:
             models[role] = create_model(selected, role)
