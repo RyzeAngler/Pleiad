@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from click import unstyle
 from pleiad.models.openai.client import OpenAIModelClient
 from pleiad.models.providers import openai
 from pydantic import ValidationError
@@ -133,7 +134,13 @@ def test_evaluation_records_unknown_usage_and_budget_exhaustion_without_fabricat
     assert result.usage.model_calls == 1
 
 
-def test_evaluation_cli_validates_offline_and_requires_explicit_real_provider(tmp_path: Path) -> None:
+@pytest.mark.parametrize("terminal", ["dumb", "xterm"], ids=["plain", "colored"])
+def test_evaluation_cli_validates_offline_and_requires_explicit_real_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    monkeypatch.setenv("TERM", terminal)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.delenv("NO_COLOR", raising=False)
     suite = tmp_path / "suite.json"
     suite.write_text(EvaluationSuite(cases=(task(),)).model_dump_json(), encoding="utf-8")
     runner = CliRunner()
@@ -143,5 +150,5 @@ def test_evaluation_cli_validates_offline_and_requires_explicit_real_provider(tm
     output = tmp_path / "report.json"
     refused = runner.invoke(evaluation_app, ["run", str(suite), str(output)])
     assert refused.exit_code != 0
-    assert "--real-provider" in refused.output
+    assert "--real-provider" in unstyle(refused.output)
     assert not output.exists()
